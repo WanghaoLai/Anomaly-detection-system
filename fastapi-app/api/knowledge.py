@@ -116,15 +116,6 @@ async def _upsert_knowledge_metadata_using(
     return knowledge.id
 
 
-async def _upsert_knowledge_metadata(info: dict, original_name: str) -> Knowledge:
-    """兼容独立调用；发布链路使用上方的显式事务版。"""
-    async with in_transaction() as connection:
-        knowledge_id = await _upsert_knowledge_metadata_using(
-            info, original_name, connection
-        )
-    return await Knowledge.get(id=knowledge_id)
-
-
 def _knowledge_snapshot(rows) -> list[dict]:
     return [{
         "id": item.id,
@@ -211,7 +202,7 @@ async def upload(
 
     try:
         await _secure_upload(file_bytes, original_name, file.content_type)
-        # P1 阶段只构建影子 collection，此时在线检索指针未变。
+        # 构建影子索引时不切换在线检索指针。
         info = await knowledge_service.stage_document_release_async(
             file_bytes,
             original_name,

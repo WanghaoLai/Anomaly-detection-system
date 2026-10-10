@@ -7,8 +7,6 @@
       <div class="page-info">
         <div class="page-title">服务器信息</div>
         <div class="page-subtitle">
-          <span>{{ data.summary.host }}</span>
-          <span class="meta-divider"></span>
           <span>{{ data.summary.gpuCount || 0 }} / {{ data.summary.expectedGpuCount }} 张 GPU</span>
           <span class="meta-divider"></span>
           <span>{{ data.summary.processes.length }} 个计算进程</span>
@@ -30,7 +28,6 @@
           >
             <div class="server-option">
               <span>{{ server.name }}</span>
-              <small>{{ server.host }}</small>
             </div>
           </el-option>
         </el-select>
@@ -43,6 +40,7 @@
         </el-tag>
         <el-tooltip content="立即刷新" placement="top">
           <el-button
+            v-if="data.user.role === '管理员'"
             class="refresh-button"
             :icon="Refresh"
             circle
@@ -356,6 +354,7 @@ import { computed, onMounted, onUnmounted, reactive } from 'vue'
 import { CopyDocument, Cpu, Document, Files, FolderOpened, Link, Monitor, Refresh, SetUp, User } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import request from '@/utils/request'
+import { loadAuthenticatedUser } from '@/utils/auth'
 
 const emptySummary = () => ({
   serverId: '',
@@ -395,7 +394,7 @@ const emptyConda = () => ({
 })
 
 const data = reactive({
-  user: JSON.parse(localStorage.getItem('system-user') || '{}'),
+  user: loadAuthenticatedUser(),
   serverOptions: [],
   selectedServerId: '',
   summary: emptySummary(),

@@ -5,7 +5,7 @@ import { APP_VERSION } from './utils/version'
 
 import '@/assets/css/global.css'
 
-document.title = `工业异常检测科研平台 ${APP_VERSION}`
+document.title = `工业视觉异常检测管理系统 ${APP_VERSION}`
 
 const app = createApp(App)
 

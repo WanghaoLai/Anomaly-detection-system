@@ -171,8 +171,21 @@ async def refresh_session(request: Request, response: Response):
         id=session.id,
         refresh_jti=session.refresh_jti,
         revoked_at__isnull=True,
-    ).update(refresh_jti=new_refresh_jti)
+    ).update(
+        refresh_jti=new_refresh_jti,
+        # Refresh JWT 与 Cookie 都从本次刷新重新计算完整有效期；数据库
+        # 会话必须在同一个 CAS 中同步延长，避免客户端持有有效令牌却被
+        # 旧的登录时刻绝对过期时间拒绝。
+        expires_at=datetime.now(timezone.utc)
+        + timedelta(days=JWT_REFRESH_EXPIRE_DAYS),
+    )
     if updated != 1:
+        # 两个相同 Refresh Token 并发通过前置校验时，只有一个 CAS 能成功。
+        # 另一个失败即构成复用信号，必须撤销整个 sid，而非只返回 401。
+        await AuthSession.filter(
+            id=session.id,
+            revoked_at__isnull=True,
+        ).update(revoked_at=datetime.now(timezone.utc))
         raise HTTPException(status_code=401, detail="刷新会话已被使用或撤销")
 
     csrf_token = request.cookies.get(CSRF_COOKIE_NAME) or new_csrf_token()

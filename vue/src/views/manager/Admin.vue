@@ -142,7 +142,7 @@ import { reactive, ref, computed } from "vue"
 import { Key, Plus, Edit, Delete } from "@element-plus/icons-vue"
 import request from "@/utils/request"
 import { ElMessageBox, ElMessage } from "element-plus"
-import { API_BASE_URL, getCsrfToken } from "@/utils/auth"
+import { API_BASE_URL, getCsrfToken, loadAuthenticatedUser } from "@/utils/auth"
 import { handleUploadError } from "@/utils/upload"
 
 const uploadUrl = API_BASE_URL + '/files/upload'
@@ -158,7 +158,7 @@ const validatePassword = (rule, value, callback) => {
 }
 
 const data = reactive({
-  user: JSON.parse(localStorage.getItem('system-user') || '{}'),
+  user: loadAuthenticatedUser(),
   pageNum: 1,
   pageSize: 8,
   total: 0,

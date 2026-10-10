@@ -1,14 +1,20 @@
 import asyncio
 import logging
 import uuid
-from datetime import UTC, datetime
-from typing import Optional
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from common.auth import get_current_admin
+from common.chat_generation import (
+    GenerationLeaseHeartbeat,
+    GenerationLeaseLostError,
+    begin_generation,
+    delete_conversation as delete_conversation_with_lock,
+    finish_generation,
+)
 from common.resource_limits import llm_capacity_limiter
 from common.result import Result
 from common.chat_history import conversation_page, message_page, recent_messages
@@ -21,7 +27,6 @@ from services.rag.operations import (
     iter_until_disconnected,
 )
 from settings import AI_CONFIG
-from tortoise.transactions import in_transaction
 
 
 router = APIRouter(
@@ -39,13 +44,23 @@ logger = logging.getLogger(__name__)
 
 
 class AdminConversationCreate(BaseModel):
-    title: Optional[str] = "新对话"
+    title: str = Field(default="新对话", min_length=1, max_length=255)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def normalize_title(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 class AdminMessageRequest(BaseModel):
     # 与用户聊天一致的入口限制：超长消息不得直写数据库并进入 LLM 上下文。
     conversation_id: int = Field(ge=1)
     message: str = Field(min_length=1, max_length=8000)
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def normalize_message(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 async def _get_owned_conversation(
@@ -142,38 +157,46 @@ async def send_message(
         current_admin["user_id"],
     )
 
-    await llm_capacity_limiter.acquire()
-    try:
-        async with in_transaction() as connection:
-            user_message = await AdminMessage.create(
-                using_db=connection,
-                conversation_id=conversation.id,
-                role="user",
-                content=data.message,
-            )
-            await AdminConversation.filter(
-                id=conversation.id,
-                admin_id=current_admin["user_id"],
-            ).using_db(connection).update(updated_at=datetime.now(UTC))
-
-        history = await recent_messages(
-            AdminMessage,
-            conversation_id=conversation.id,
-            history_limit=int(AI_CONFIG["max_history"]),
-        )
-        history_list = [{"role": msg.role, "content": msg.content} for msg in history]
-    except BaseException:
-        llm_capacity_limiter.release()
-        raise
     request_id = str(uuid.uuid4())
 
     async def generate():
         full_response = ""
         terminal = False
+        capacity_acquired = False
+        generation_started = False
+        heartbeat = None
+        user_message = None
         try:
+            active_conversation, user_message = await begin_generation(
+                AdminConversation,
+                AdminMessage,
+                conversation_id=conversation.id,
+                owner_field="admin",
+                owner_id=current_admin["user_id"],
+                token=request_id,
+                content=data.message,
+            )
+            generation_started = True
+            heartbeat = GenerationLeaseHeartbeat(
+                AdminConversation,
+                conversation.id,
+                request_id,
+            )
+            heartbeat.start()
+            await heartbeat.wait(llm_capacity_limiter.acquire())
+            capacity_acquired = True
+            history = await heartbeat.wait(recent_messages(
+                AdminMessage,
+                conversation_id=conversation.id,
+                history_limit=int(AI_CONFIG["max_history"]),
+                before_id=user_message.id,
+            ))
+            history_list = [
+                {"role": msg.role, "content": msg.content} for msg in history
+            ]
             events = _chat_service.process_message_events(
                 data.message,
-                history_list[:-1],
+                history_list,
                 current_admin["user_id"],
                 principal=current_admin,
                 audit_context={
@@ -183,9 +206,9 @@ async def send_message(
                     "message_id": user_message.id,
                 },
             )
-            async for event in iter_until_disconnected(
+            async for event in heartbeat.iterate(iter_until_disconnected(
                 events, request.is_disconnected
-            ):
+            )):
                 if event.get("type") == "content":
                     chunk = str(event.get("content") or "")
                     full_response += chunk
@@ -195,20 +218,20 @@ async def send_message(
 
             if not full_response:
                 raise RuntimeError("生成完成但回答为空")
-            await AdminMessage.create(
+            await heartbeat.wait(AdminMessage.create(
                 conversation_id=conversation.id,
                 role="assistant",
                 content=full_response,
-            )
-            if conversation.title == "新对话":
+            ))
+            if active_conversation.title == "新对话":
                 title = (
                     data.message[:20] + "..."
                     if len(data.message) > 20 else data.message
                 )
-                await AdminConversation.filter(
+                await heartbeat.wait(AdminConversation.filter(
                     id=conversation.id,
                     admin_id=current_admin["user_id"],
-                ).update(title=title)
+                ).update(title=title))
             terminal = True
             yield encode_sse(
                 {"status": "completed", "done": True}, event="done"
@@ -216,11 +239,12 @@ async def send_message(
         except asyncio.CancelledError:
             interrupted = PUBLIC_FAILURE_MESSAGES["stream_disconnected"]
             try:
-                await asyncio.shield(AdminMessage.create(
-                    conversation_id=conversation.id,
-                    role="assistant",
-                    content=interrupted,
-                ))
+                if generation_started:
+                    await asyncio.shield(AdminMessage.create(
+                        conversation_id=conversation.id,
+                        role="assistant",
+                        content=interrupted,
+                    ))
             except Exception:
                 logger.exception(
                     "记录管理员 SSE 断开状态失败: conversation=%s",
@@ -232,20 +256,42 @@ async def send_message(
             )
             raise
         except Exception as exc:
-            code = str(getattr(exc, "code", "generation_failed"))
-            message = PUBLIC_FAILURE_MESSAGES.get(
-                code, PUBLIC_FAILURE_MESSAGES["generation_failed"]
-            )
-            logger.exception(
-                "管理员聊天生成失败: conversation=%s code=%s",
-                conversation.id,
-                code,
-            )
-            await AdminMessage.create(
-                conversation_id=conversation.id,
-                role="assistant",
-                content=message,
-            )
+            lease_lost = isinstance(exc, GenerationLeaseLostError)
+            if lease_lost:
+                code = "generation_lease_lost"
+                message = str(exc)
+                logger.warning(
+                    "管理员聊天生成租约失效: conversation=%s",
+                    conversation.id,
+                )
+            elif isinstance(exc, HTTPException):
+                code = str(exc.status_code)
+                message = str(exc.detail)
+                logger.info(
+                    "管理员聊天请求被拒绝: conversation=%s code=%s",
+                    conversation.id,
+                    code,
+                )
+            else:
+                code = str(getattr(exc, "code", "generation_failed"))
+                message = PUBLIC_FAILURE_MESSAGES.get(
+                    code, PUBLIC_FAILURE_MESSAGES["generation_failed"]
+                )
+                logger.exception(
+                    "管理员聊天生成失败: conversation=%s code=%s",
+                    conversation.id,
+                    code,
+                )
+            if generation_started and not lease_lost:
+                create_failure = AdminMessage.create(
+                    conversation_id=conversation.id,
+                    role="assistant",
+                    content=message,
+                )
+                if heartbeat is not None:
+                    await heartbeat.wait(create_failure)
+                else:
+                    await create_failure
             terminal = True
             yield encode_sse({
                 "status": "failed",
@@ -258,7 +304,24 @@ async def send_message(
                 "done": True,
             }, event="done")
         finally:
-            llm_capacity_limiter.release()
+            if capacity_acquired:
+                llm_capacity_limiter.release()
+            if heartbeat is not None:
+                await heartbeat.close()
+            if generation_started:
+                try:
+                    await asyncio.shield(
+                        finish_generation(
+                            AdminConversation,
+                            conversation.id,
+                            request_id,
+                        )
+                    )
+                except Exception:
+                    logger.exception(
+                        "释放管理员会话生成租约失败: conversation=%s",
+                        conversation.id,
+                    )
             if not terminal:
                 logger.info(
                     "管理员 SSE 流非正常终止: conversation=%s status=disconnected",
@@ -282,13 +345,11 @@ async def delete_conversation(
     conversation_id: int,
     current_admin: dict = Depends(get_current_admin),
 ):
-    conversation = await _get_owned_conversation(
-        conversation_id,
-        current_admin["user_id"],
+    await delete_conversation_with_lock(
+        AdminConversation,
+        AdminMessage,
+        conversation_id=conversation_id,
+        owner_field="admin",
+        owner_id=current_admin["user_id"],
     )
-    await AdminMessage.filter(conversation_id=conversation.id).delete()
-    await AdminConversation.filter(
-        id=conversation.id,
-        admin_id=current_admin["user_id"],
-    ).delete()
     return Result.success()

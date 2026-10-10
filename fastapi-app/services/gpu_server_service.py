@@ -210,17 +210,46 @@ class GpuServerService:
                 await connection.wait_closed()
 
     async def get_summary(self, force: bool = False) -> dict[str, Any]:
+        request_started = time.monotonic()
         cache_age = time.monotonic() - self._cache_time
         if not force and self._summary_cache and cache_age < self.config["status_cache_seconds"]:
             return self._summary_cache
 
         async with self._summary_lock:
             cache_age = time.monotonic() - self._cache_time
+            # 多个强制刷新同时到达时，等待者复用本请求开始后刚完成的采集，
+            # 避免锁只把并发 SSH 放大变成串行 SSH。
+            if force and self._summary_cache and self._cache_time >= request_started:
+                return self._summary_cache
             if not force and self._summary_cache and cache_age < self.config["status_cache_seconds"]:
                 return self._summary_cache
             self._summary_cache = await self._collect_summary()
             self._cache_time = time.monotonic()
             return self._summary_cache
+
+    def summary_for_user(
+        self,
+        summary: dict[str, Any],
+        app_username: str,
+    ) -> dict[str, Any]:
+        """保留服务器汇总，只暴露映射 Linux 账号自己的进程。"""
+        try:
+            linux_username = self.resolve_linux_account(app_username)
+        except GpuServerError:
+            linux_username = None
+        filtered = {
+            **summary,
+            "processes": [
+                dict(process)
+                for process in summary.get("processes") or []
+                if linux_username is not None
+                and process.get("username") == linux_username
+            ],
+        }
+        # 普通用户只需要服务器逻辑名称和自己的资源视图。
+        # 主机地址属于部署边界，不随业务响应暴露。
+        filtered.pop("host", None)
+        return filtered
 
     def resolve_linux_account(self, app_username: str) -> str:
         try:
@@ -654,10 +683,6 @@ class GpuServerRegistry:
     def default_service(self) -> GpuServerService:
         return self._services[self._default_id]
 
-    @property
-    def default_id(self) -> str:
-        return self._default_id
-
     def get(self, server_id: str = "") -> GpuServerService:
         selected_id = (server_id or self._default_id).strip()
         service = self._services.get(selected_id)
@@ -739,6 +764,3 @@ if not gpu_server_configuration_status["healthy"]:
         "GPU 追加服务器配置无效，已回退到主服务器: %s",
         gpu_server_configuration_status["error"],
     )
-
-# 保留旧单例导出，避免历史测试与内部调用失效。
-gpu_server_service = gpu_server_registry.default_service

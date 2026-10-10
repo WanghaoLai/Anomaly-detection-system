@@ -9,6 +9,7 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from services.chat_service import ChatService  # noqa: E402
 from services.knowledge_service import _approx_token_len  # noqa: E402
+from services.rag.answering import HistoryAwareQueryTransformer  # noqa: E402
 
 
 class ChatServiceRagLoggingTests(unittest.TestCase):
@@ -18,7 +19,7 @@ class ChatServiceRagLoggingTests(unittest.TestCase):
         service = ChatService(Mock(), knowledge)
 
         with self.assertLogs("services.chat_service", level="ERROR") as captured:
-            context = service._get_rag_context("查询")
+            context = service._retrieve_packed_context("查询").text
 
         self.assertEqual(context, "")
         self.assertIn("RAG 检索失败并进入无知识拒答", "\n".join(captured.output))
@@ -35,7 +36,7 @@ class ChatServiceRagLoggingTests(unittest.TestCase):
         service.rag_hybrid_enabled = False
 
         with self.assertLogs("services.chat_service", level="INFO") as captured:
-            context = service._get_rag_context("敏感查询原文")
+            context = service._retrieve_packed_context("敏感查询原文").text
 
         logs = "\n".join(captured.output)
         self.assertIn("RAG 检索完成", logs)
@@ -63,7 +64,9 @@ class ChatServiceRagLoggingTests(unittest.TestCase):
         service.rag_score_threshold = 0.20
         service.rag_hybrid_enabled = True
 
-        context = service._get_rag_context("watch -n 2 nvidia-smi 命令是什么？")
+        context = service._retrieve_packed_context(
+            "watch -n 2 nvidia-smi 命令是什么？"
+        ).text
 
         self.assertIn("watch -n 2 nvidia-smi", context)
         self.assertIn("[K1]", context)
@@ -82,7 +85,7 @@ class ChatServiceRagLoggingTests(unittest.TestCase):
         service = ChatService(Mock(), knowledge)
 
         with self.assertLogs("services.chat_service", level="WARNING") as captured:
-            context = service._get_rag_context("查询")
+            context = service._retrieve_packed_context("查询").text
 
         self.assertIn("dense 答案", context)
         self.assertIn("已降级为 dense", "\n".join(captured.output))
@@ -119,7 +122,9 @@ class ChatServiceRagLoggingTests(unittest.TestCase):
             {"role": "assistant", "content": "由管理员批准。"},
         ]
 
-        query = service._build_retrieval_query("那 macOS 呢？", history)
+        query = HistoryAwareQueryTransformer(
+            service.rag_query_history_turns
+        ).transform("那 macOS 呢？", history)
 
         self.assertIn("Windows 如何配置 ZeroTier", query)
         self.assertIn("服务端如何批准设备", query)
@@ -130,7 +135,9 @@ class ChatServiceRagLoggingTests(unittest.TestCase):
         service = ChatService(Mock(), Mock())
         question = "PBAS 算法中的 threshold 参数如何影响异常检测结果？"
 
-        query = service._build_retrieval_query(
+        query = HistoryAwareQueryTransformer(
+            service.rag_query_history_turns
+        ).transform(
             question,
             [{"role": "user", "content": "如何登录服务器？"}],
         )
@@ -155,7 +162,8 @@ class ChatServiceRagLoggingTests(unittest.TestCase):
             },
         ]
 
-        context, used_tokens = service._build_numbered_context(results)
+        packed = service._pack_context(results)
+        context, used_tokens = packed.text, packed.token_count
 
         self.assertIn("[K1] 来源：manual.md / 配置", context)
         self.assertIn("内容已按上下文预算截断", context)

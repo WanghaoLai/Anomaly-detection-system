@@ -9,13 +9,22 @@ from common.auth import (
 from common.exception_handler import CustomException
 from common.result import PageInfo, Result
 from fastapi import APIRouter, Depends, HTTPException, Query
-from models import AuthSession, Conversation, InferenceJob, Message, TrainingJob, User
+from models import (
+    AuthSession,
+    Conversation,
+    FileUploadThrottle,
+    InferenceJob,
+    Message,
+    TrainingJob,
+    User,
+)
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from tortoise.contrib.pydantic import pydantic_model_creator
 from tortoise.exceptions import IntegrityError
+from tortoise.transactions import in_transaction
+from services.stored_file_service import detach_owned_files, remove_detached_files
 
 router = APIRouter(prefix="/user", dependencies=[Depends(get_current_user)])
-UserPydantic = pydantic_model_creator(User)
 UserReadPydantic = pydantic_model_creator(
     User,
     exclude=("password", "token_version"),
@@ -140,37 +149,63 @@ async def reset_password(
 
 @router.delete("/delete/{user_id}", dependencies=[Depends(get_current_admin)])
 async def delete(user_id: int):
-    # 删除账号前必须先处理其名下任务：owner 悬挂会让归档、硬删除和
-    # 审计记录失去主体，进行中的任务更会直接失去管控。
-    if await TrainingJob.filter(
-        owner_id=user_id,
-        owner_role="用户",
-        status__in={"QUEUED", "STARTING", "RUNNING", "STOPPING"},
-    ).exists():
-        raise CustomException("该用户仍有进行中的训练任务，请先停止或等待结束")
-    if await InferenceJob.filter(
-        owner_id=user_id,
-        owner_role="用户",
-        status__in={"QUEUED", "STARTING", "RUNNING"},
-    ).exists():
-        raise CustomException("该用户仍有进行中的推理任务，请先停止或等待结束")
-    if (
-        await TrainingJob.filter(owner_id=user_id, owner_role="用户").exists()
-        or await InferenceJob.filter(
-            owner_id=user_id, owner_role="用户"
-        ).exists()
-    ):
-        raise CustomException(
-            "该用户存在历史任务记录，请先由管理员清理或归档相关任务"
+    detached_files: list[str] = []
+    async with in_transaction() as connection:
+        # 锁定账号并在同一事务内完成前置检查和删除，任何一步失败都回滚。
+        user = await User.filter(id=user_id).using_db(
+            connection
+        ).select_for_update().first()
+        if user is None:
+            raise CustomException("未找到用户", status_code=404)
+
+        # 删除账号前必须先处理其名下任务：owner 悬挂会让归档、硬删除和
+        # 审计记录失去主体，进行中的任务更会直接失去管控。
+        if await TrainingJob.filter(
+            owner_id=user_id,
+            owner_role="用户",
+            status__in={"QUEUED", "STARTING", "RUNNING", "STOPPING"},
+        ).using_db(connection).exists():
+            raise CustomException("该用户仍有进行中的训练任务，请先停止或等待结束")
+        if await InferenceJob.filter(
+            owner_id=user_id,
+            owner_role="用户",
+            status__in={"QUEUED", "STARTING", "RUNNING", "STOPPING"},
+        ).using_db(connection).exists():
+            raise CustomException("该用户仍有进行中的推理任务，请先停止或等待结束")
+        if (
+            await TrainingJob.filter(
+                owner_id=user_id, owner_role="用户"
+            ).using_db(connection).exists()
+            or await InferenceJob.filter(
+                owner_id=user_id, owner_role="用户"
+            ).using_db(connection).exists()
+        ):
+            raise CustomException(
+                "该用户存在历史任务记录，请先由管理员清理或归档相关任务"
+            )
+        conversation_ids = list(
+            await Conversation.filter(user_id=user_id).using_db(
+                connection
+            ).values_list("id", flat=True)
         )
-    conversation_ids = list(
-        await Conversation.filter(user_id=user_id).values_list("id", flat=True)
-    )
-    if conversation_ids:
-        await Message.filter(conversation_id__in=conversation_ids).delete()
-        await Conversation.filter(user_id=user_id).delete()
-    await AuthSession.filter(user_id=user_id, role="用户").delete()
-    await User.filter(id=user_id).delete()
+        if conversation_ids:
+            await Message.filter(conversation_id__in=conversation_ids).using_db(
+                connection
+            ).delete()
+            await Conversation.filter(user_id=user_id).using_db(connection).delete()
+        await AuthSession.filter(user_id=user_id, role="用户").using_db(
+            connection
+        ).delete()
+        detached_files = await detach_owned_files(
+            user_id,
+            "用户",
+            connection=connection,
+        )
+        await FileUploadThrottle.filter(key=f"用户:{user_id}").using_db(
+            connection
+        ).delete()
+        await User.filter(id=user_id).using_db(connection).delete()
+    await remove_detached_files(detached_files)
     return Result.success()
 
 

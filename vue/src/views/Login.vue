@@ -7,8 +7,8 @@
       <div class="glow glow--3"></div>
     </div>
     <div class="login-box">
-      <div class="login-title">机器人与智能系统实验室</div>
-      <div class="login-subtitle">异常检测科研平台</div>
+      <div class="login-title">工业视觉异常检测管理系统</div>
+      <div class="login-subtitle">V1.0</div>
       <el-form :model="data.form"  ref="formRef" :rules="data.rules">
         <el-form-item prop="username">
           <el-input :prefix-icon="User" size="large" v-model="data.form.username" placeholder="请输入账号" />
@@ -30,8 +30,7 @@
         还没有账号？请 <a href="/register">注册</a>
       </div>
       <div class="login-copyright">
-        <div class="version-line">{{ APP_VERSION }}</div>
-        Copyright &copy; 2026 机器人与智能系统实验室 All Rights Reserved
+        Copyright &copy; 2026 All Rights Reserved
       </div>
     </div>
   </div>
@@ -41,7 +40,6 @@
   import { onMounted, reactive, ref } from "vue";
   import { User, Lock } from "@element-plus/icons-vue";
   import request from "@/utils/request";
-  import { APP_VERSION } from "@/utils/version";
   import { saveAuthenticatedUser } from "@/utils/auth";
   import {ElMessage} from "element-plus";
   import router from "@/router";
@@ -240,10 +238,4 @@ a:hover {
   letter-spacing: 0.5px;
 }
 
-.login-copyright .version-line {
-  margin-bottom: 4px;
-  font-weight: 600;
-  letter-spacing: 1.5px;
-  color: #98a6b8;
-}
 </style>

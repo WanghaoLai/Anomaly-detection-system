@@ -56,10 +56,14 @@ async def recent_messages(
     *,
     conversation_id: int,
     history_limit: int,
+    before_id: int,
 ) -> list:
-    # 调用方已经写入当前用户消息，因此多取一条并在传给 ChatService 时
-    # 去掉最后一条，可精确保留配置数量的既往上下文。
+    # 以当前用户消息的主键作为明确截止点。同一会话即使
+    # 存在并发写入，也不会靠“最后一条就是当前消息”的假设截取。
+    if history_limit <= 0:
+        return []
     newest_first = await model.filter(
-        conversation_id=conversation_id
-    ).order_by("-id").limit(max(1, history_limit) + 1)
+        conversation_id=conversation_id,
+        id__lt=before_id,
+    ).order_by("-id").limit(history_limit)
     return list(reversed(newest_first))

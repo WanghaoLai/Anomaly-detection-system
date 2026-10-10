@@ -47,7 +47,7 @@
           <el-table-column label="算法" prop="algorithmName" min-width="170" show-overflow-tooltip />
           <el-table-column label="数据集" prop="datasetName" width="110" />
           <el-table-column label="GPU 服务器" width="150" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.serverName || row.serverId }} · {{ row.serverHost }}</template>
+            <template #default="{ row }">{{ row.serverName || row.serverId }}</template>
           </el-table-column>
           <el-table-column label="状态" width="100" align="center">
             <template #default="{ row }">
@@ -123,7 +123,7 @@
             <el-option
               v-for="server in data.options.servers"
               :key="server.id"
-              :label="`${server.name} (${server.host})`"
+              :label="`${server.name}`"
               :value="server.id"
             />
           </el-select>
@@ -237,7 +237,7 @@
           </el-descriptions-item>
           <el-descriptions-item label="算法">{{ data.detail.algorithmName }}</el-descriptions-item>
           <el-descriptions-item label="数据集">{{ data.detail.datasetName }}</el-descriptions-item>
-          <el-descriptions-item label="GPU 服务器">{{ data.detail.serverName || data.detail.serverId }} · {{ data.detail.serverHost }}</el-descriptions-item>
+          <el-descriptions-item label="GPU 服务器">{{ data.detail.serverName || data.detail.serverId }}</el-descriptions-item>
           <el-descriptions-item label="GPU">{{ data.detail.assignedGpu ?? '--' }}</el-descriptions-item>
           <el-descriptions-item label="尝试次数">#{{ data.detail.attempt }}</el-descriptions-item>
           <el-descriptions-item label="退出码">{{ data.detail.exitCode ?? '--' }}</el-descriptions-item>
@@ -443,7 +443,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { DataLine, Plus, Refresh } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '@/utils/request'
-import { API_BASE_URL } from '@/utils/auth'
+import { API_BASE_URL, loadAuthenticatedUser } from '@/utils/auth'
 
 const createFormRef = ref()
 const logConsoleRef = ref()
@@ -466,7 +466,7 @@ const calcPageSize = () => {
 }
 
 const data = reactive({
-  user: JSON.parse(localStorage.getItem('system-user') || '{}'),
+  user: loadAuthenticatedUser(),
   options: { servers: [], algorithms: [], datasets: [], gpuOptions: [] },
   jobs: [],
   total: 0,

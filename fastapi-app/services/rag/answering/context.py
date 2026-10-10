@@ -389,13 +389,6 @@ class ContextPacker:
             omitted_node_count=omitted_nodes,
         )
 
-    def build(self, results: list) -> tuple[str, int]:
-        """兼容 P0 `NumberedContextBuilder.build` 返回结构。"""
-
-        packed = self.pack(results)
-        return packed.text, packed.token_count
-
-
 __all__ = [
     "ContextPacker",
     "ContextPackingPolicy",

@@ -5,6 +5,7 @@ from typing import Any, Literal
 from common.auth import get_current_admin, get_current_user
 from common.exception_handler import CustomException
 from common.result import PageInfo, Result
+from common.response_visibility import admin_only_fields
 from common.sequential_number import next_sequential_number
 from fastapi import APIRouter, Depends, Query
 from models import Algorithm, AlgorithmInfo, TrainingJob
@@ -72,16 +73,6 @@ class AlgorithmUpdatePydantic(AlgorithmCreatePydantic):
     id: int = Field(gt=0)
 
 
-class AlgorithmInfoCreatePydantic(AlgorithmInfoFields):
-    """兼容历史缺失详情记录的修复入口。"""
-
-    algorithm_id: int = Field(alias="algorithmId", gt=0)
-
-
-class AlgorithmInfoUpdatePydantic(AlgorithmInfoFields):
-    id: int = Field(gt=0)
-
-
 ALGORITHM_INFO_FIELDS = {
     "server_id", "framework", "framework_version", "python_version", "cuda_requirement",
     "conda_env_name", "conda_env_path", "working_directory",
@@ -124,9 +115,9 @@ def _serialize_json_field(value):
 async def select_page(
     name: str = "",
     serverId: str = "",
-    userId: int = 0,
     pageNum: int = Query(1, ge=1),
     pageSize: int = Query(5, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
 ):
     query = Algorithm.filter(deleted_at__isnull=True)
     if name:
@@ -142,7 +133,7 @@ async def select_page(
     for algorithm in algorithms:
         info = algorithm.algorithm_info
         server = _server_identity_for_response(info.server_id if info else None)
-        result.append({
+        result.append(admin_only_fields({
             "id": algorithm.id,
             "algorithm_no": algorithm.algorithm_no,
             "name": algorithm.name,
@@ -171,7 +162,13 @@ async def select_page(
             "resource_spec_json": _serialize_json_field(info.resource_spec_json) if info else None,
             "dataset_requirement_json": _serialize_json_field(info.dataset_requirement_json) if info else None,
             "created_by_name": algorithm.created_by.username if algorithm.created_by else None,
-        })
+        }, current_user, {
+            "server_host",
+            "conda_env_path",
+            "working_directory",
+            "train_entrypoint",
+            "inference_entrypoint",
+        }))
     return Result.success(PageInfo(total=total, list=result))
 
 
@@ -262,44 +259,4 @@ async def delete(id: int):
             "该算法仍被训练任务引用，请先处理相关任务",
             status_code=409,
         ) from exc
-    return Result.success()
-
-
-@router.post("/info/add", dependencies=[Depends(get_current_admin)])
-async def add_info(payload: AlgorithmInfoCreatePydantic):
-    _validate_server(payload.server_id)
-    if not await Algorithm.filter(id=payload.algorithm_id).exists():
-        raise CustomException("算法不存在", status_code=404)
-    try:
-        await AlgorithmInfo.create(
-            algorithm_id=payload.algorithm_id,
-            **_algorithm_info_data(payload),
-        )
-    except IntegrityError as exc:
-        raise CustomException("算法运行配置已存在", status_code=409) from exc
-    return Result.success()
-
-
-@router.put("/info/update", dependencies=[Depends(get_current_admin)])
-async def update_info(payload: AlgorithmInfoUpdatePydantic):
-    _validate_server(payload.server_id)
-    async with in_transaction() as connection:
-        info = await AlgorithmInfo.filter(id=payload.id).using_db(
-            connection
-        ).select_for_update().first()
-        if info is None:
-            raise CustomException("算法运行配置不存在", status_code=404)
-        if (
-            info.server_id != payload.server_id
-            and await TrainingJob.filter(algorithm_id=info.algorithm_id).using_db(
-                connection
-            ).exists()
-        ):
-            raise CustomException(
-                "该算法已被训练任务引用，不能更换所属服务器；请为新服务器新增一条算法记录",
-                status_code=409,
-            )
-        await AlgorithmInfo.filter(id=payload.id).using_db(connection).update(
-            **_algorithm_info_data(payload)
-        )
     return Result.success()

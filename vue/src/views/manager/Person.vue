@@ -73,7 +73,7 @@ import { reactive, ref } from "vue"
 import { User, Plus, Camera, Edit, Check, Key } from "@element-plus/icons-vue"
 import request from "@/utils/request"
 import { ElMessage } from "element-plus"
-import { API_BASE_URL, getCsrfToken } from "@/utils/auth"
+import { API_BASE_URL, getCsrfToken, loadAuthenticatedUser } from "@/utils/auth"
 import { handleUploadError } from "@/utils/upload"
 
 const uploadUrl = API_BASE_URL + '/files/upload'
@@ -81,7 +81,7 @@ const uploadHeaders = { 'X-CSRF-Token': getCsrfToken() }
 
 const formRef = ref()
 const data = reactive({
-  user: JSON.parse(localStorage.getItem('system-user') || '{}'),
+  user: loadAuthenticatedUser(),
   rules: {
     username: [{ required: true, message: '请输入账号', trigger: 'blur' }],
     name: [{ required: true, message: '请输入名称', trigger: 'blur' }],

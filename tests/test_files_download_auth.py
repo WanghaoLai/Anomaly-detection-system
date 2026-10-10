@@ -59,8 +59,8 @@ class FilesDownloadAuthTests(unittest.TestCase):
             "UPLOAD_DIR",
             Path(directory),
         ), patch.object(
-            files_api.StoredFile,
-            "create",
+            files_api,
+            "_persist_file_record",
             new=AsyncMock(),
         ):
             response = TestClient(app).post(

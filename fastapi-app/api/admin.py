@@ -14,6 +14,7 @@ from models import (
     Algorithm,
     AuthSession,
     Dataset,
+    FileUploadThrottle,
     InferenceJob,
     TrainingJob,
 )
@@ -21,9 +22,9 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from tortoise.contrib.pydantic import pydantic_model_creator
 from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
+from services.stored_file_service import detach_owned_files, remove_detached_files
 
 router = APIRouter(prefix="/admin", dependencies=[Depends(get_current_admin)])
-AdminPydantic = pydantic_model_creator(Admin)
 AdminReadPydantic = pydantic_model_creator(
     Admin,
     exclude=("password", "token_version"),
@@ -158,6 +159,7 @@ async def delete(
     if admin_id == current_admin["user_id"]:
         raise CustomException("不能删除当前登录的管理员账号")
 
+    detached_files: list[str] = []
     try:
         async with in_transaction() as connection:
             admin = await Admin.filter(id=admin_id).using_db(
@@ -201,6 +203,14 @@ async def delete(
                 user_id=admin_id,
                 role="管理员",
             ).using_db(connection).delete()
+            detached_files = await detach_owned_files(
+                admin_id,
+                "管理员",
+                connection=connection,
+            )
+            await FileUploadThrottle.filter(key=f"管理员:{admin_id}").using_db(
+                connection
+            ).delete()
             deleted = await Admin.filter(id=admin_id).using_db(connection).delete()
             if deleted != 1:
                 raise CustomException("管理员状态已变化，请重试", status_code=409)
@@ -210,17 +220,8 @@ async def delete(
             "该管理员仍有关联数据，暂时无法删除",
             status_code=409,
         ) from exc
+    await remove_detached_files(detached_files)
     return Result.success()
-
-
-@router.get("/selectAll")
-async def select_all(name: str = ""):
-    admin_list = await Admin.filter(name__contains=name)
-    admin_list = [
-        AdminReadPydantic.model_validate(admin).model_dump()
-        for admin in admin_list
-    ]
-    return Result.success(admin_list)
 
 
 @router.get("/selectPage")

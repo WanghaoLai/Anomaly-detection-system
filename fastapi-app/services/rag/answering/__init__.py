@@ -1,11 +1,7 @@
 """上下文构建、提示、Grounding 校验和回答生成应用层。"""
 
 from .context import ContextPacker, ContextPackingPolicy, PackedContext
-from .prompting import (
-    HistoryAwareQueryTransformer,
-    PromptBuilder,
-    RAGGenerationPipeline,
-)
+from .prompting import HistoryAwareQueryTransformer
 from .phase3 import (
     DashScopeIntentClassifier,
     DashScopeQueryRewriter,
@@ -49,9 +45,7 @@ __all__ = [
     "LLMResult",
     "LLMTimeoutError",
     "PackedContext",
-    "PromptBuilder",
     "QueryModeRouter",
-    "RAGGenerationPipeline",
     "VerifiedAnswer",
     "DashScopeIntentClassifier",
     "DashScopeQueryRewriter",

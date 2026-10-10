@@ -86,12 +86,13 @@
 import { reactive, ref, computed } from "vue"
 import { Bell, Plus, Edit, Delete } from "@element-plus/icons-vue"
 import request from "@/utils/request"
+import { loadAuthenticatedUser } from "@/utils/auth"
 import { ElMessage, ElMessageBox } from "element-plus"
 
 const formRef = ref()
 
 const data = reactive({
-  user: JSON.parse(localStorage.getItem('system-user') || '{}'),
+  user: loadAuthenticatedUser(),
   form: {},
   formVisible: false,
   name: null,

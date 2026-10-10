@@ -33,8 +33,8 @@ class RegistrationRateLimiterTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch(
             "common.registration_rate_limiter.REGISTRATION_RATE_LIMIT_ATTEMPTS", 2
         ):
-            await limiter.record_registration("203.0.113.8")
-            await limiter.record_registration("203.0.113.8")
+            await limiter.consume("203.0.113.8")
+            await limiter.consume("203.0.113.8")
             with self.assertRaises(HTTPException) as ctx:
                 await limiter.check("203.0.113.8")
 

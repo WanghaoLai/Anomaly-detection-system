@@ -2,11 +2,13 @@ import asyncio
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 BACKEND_DIR = Path(__file__).parents[1] / "fastapi-app"
 sys.path.insert(0, str(BACKEND_DIR))
 
 from common.login_rate_limiter import LoginRateLimiter
+from fastapi import HTTPException
 from models import LoginThrottle
 from tortoise import Tortoise, connections
 
@@ -38,6 +40,30 @@ class LoginRateLimiterConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
         keys = LoginRateLimiter._keys("203.0.113.10", "test-user", "用户")
         records = await LoginThrottle.filter(key__in=keys)
-        self.assertEqual(len(records), 2)
+        self.assertEqual(len(records), 3)
         self.assertEqual({record.failures for record in records}, {6})
 
+    async def test_source_bucket_blocks_username_rotation(self):
+        limiter = LoginRateLimiter()
+        with patch(
+            "common.login_rate_limiter.LOGIN_IP_RATE_LIMIT_ATTEMPTS", 3
+        ):
+            for username in ("unknown-a", "unknown-b", "unknown-c"):
+                await limiter.record_failure("203.0.113.20", username, "用户")
+
+            with self.assertRaises(HTTPException) as raised:
+                await limiter.check("203.0.113.20", "unknown-d", "用户")
+
+        self.assertEqual(raised.exception.status_code, 429)
+
+    async def test_success_does_not_reset_source_bucket(self):
+        limiter = LoginRateLimiter()
+        with patch(
+            "common.login_rate_limiter.LOGIN_IP_RATE_LIMIT_ATTEMPTS", 2
+        ):
+            await limiter.record_failure("203.0.113.30", "first", "用户")
+            await limiter.record_success("203.0.113.30", "first", "用户")
+            await limiter.record_failure("203.0.113.30", "second", "用户")
+
+            with self.assertRaises(HTTPException):
+                await limiter.check("203.0.113.30", "third", "用户")

@@ -15,13 +15,18 @@ from pathlib import PurePosixPath
 from typing import Any, BinaryIO
 
 from models import Algorithm, Dataset, InferenceJob, TrainingArtifact, TrainingJob
+from tortoise.expressions import Subquery
 from services.training_executor_service import TrainingExecutorError, training_executor_service
 from services.training_reliability import safe_artifact_path
 from services.gpu_server_service import GpuServerError, gpu_server_registry
+from common.response_visibility import is_admin
 
 
 class ExperimentResultError(RuntimeError):
     pass
+
+
+MAX_RUN_PAGE = 200
 
 
 def _owned(query, current_user: dict[str, Any]):
@@ -86,21 +91,23 @@ class ExperimentResultService:
     async def options(self, current_user: dict[str, Any]) -> dict[str, Any]:
         training = _owned(TrainingJob.filter(
             status="SUCCEEDED",
+            server_id=training_executor_service.server_id,
             artifacts__artifact_role="EVALUATION_VISUALIZATION",
             artifacts__downloadable=True,
         ).distinct(), current_user)
         inference = _owned(InferenceJob.filter(
-            status="SUCCEEDED", result_json__isnull=False,
+            status="SUCCEEDED",
+            server_id=training_executor_service.server_id,
+            result_json__isnull=False,
         ), current_user)
-        training_rows = await training.values("algorithm_id", "dataset_id")
-        inference_rows = await inference.values("training_job_id")
-        inference_source_ids = {row["training_job_id"] for row in inference_rows}
-        if inference_source_ids:
-            training_rows.extend(
-                await TrainingJob.filter(id__in=inference_source_ids).values(
-                    "algorithm_id", "dataset_id"
-                )
-            )
+        training_rows = await training.distinct().values("algorithm_id", "dataset_id")
+        inference_source_ids = inference.values("training_job_id")
+        training_rows.extend(
+            await TrainingJob.filter(
+                id__in=Subquery(inference_source_ids),
+                server_id=training_executor_service.server_id,
+            ).distinct().values("algorithm_id", "dataset_id")
+        )
         algorithm_ids = {row["algorithm_id"] for row in training_rows}
         dataset_ids = {row["dataset_id"] for row in training_rows}
         algorithms = await Algorithm.filter(id__in=algorithm_ids).order_by("name") if algorithm_ids else []
@@ -127,40 +134,44 @@ class ExperimentResultService:
         page_num: int,
         page_size: int,
     ) -> tuple[int, list[dict[str, Any]]]:
+        if page_num < 1 or page_num > MAX_RUN_PAGE:
+            raise ExperimentResultError(
+                f"实验结果页码必须在 1 到 {MAX_RUN_PAGE} 之间"
+            )
         fetch_limit = page_num * page_size
         include_training = source_type in {"", "TRAINING"}
         include_inference = source_type in {"", "INFERENCE"}
 
+        artifact_job_ids = TrainingArtifact.filter(
+            artifact_role="EVALUATION_VISUALIZATION",
+            downloadable=True,
+        ).values("job_id")
         training_query = _owned(TrainingJob.filter(
             status="SUCCEEDED",
-            artifacts__artifact_role="EVALUATION_VISUALIZATION",
-            artifacts__downloadable=True,
-        ).distinct(), current_user)
+            server_id=training_executor_service.server_id,
+            id__in=Subquery(artifact_job_ids),
+        ), current_user)
         if algorithm_id:
             training_query = training_query.filter(algorithm_id=algorithm_id)
         if dataset_id:
             training_query = training_query.filter(dataset_id=dataset_id)
 
-        source_filter = TrainingJob.all()
         if algorithm_id:
-            source_filter = source_filter.filter(algorithm_id=algorithm_id)
+            inference_query_filter = {"training_job__algorithm_id": algorithm_id}
+        else:
+            inference_query_filter = {}
         if dataset_id:
-            source_filter = source_filter.filter(dataset_id=dataset_id)
-        source_ids = None
-        if algorithm_id or dataset_id:
-            source_ids = await source_filter.values_list("id", flat=True)
+            inference_query_filter["training_job__dataset_id"] = dataset_id
         inference_query = _owned(InferenceJob.filter(
-            status="SUCCEEDED", result_json__isnull=False,
+            status="SUCCEEDED",
+            server_id=training_executor_service.server_id,
+            result_json__isnull=False,
+            **inference_query_filter,
         ), current_user)
-        if source_ids is not None:
-            inference_query = inference_query.filter(training_job_id__in=source_ids)
 
-        # MySQL JOIN 下 Tortoise 的 count() 不会可靠保留 DISTINCT，按主键去重
-        # 才能保证分页总数等于用户实际看到的实验批次。
-        training_total = (
-            len(set(await training_query.values_list("id", flat=True)))
-            if include_training else 0
-        )
+        # 可视化存在性通过子查询表达，外层 TrainingJob 不再因 artifact JOIN
+        # 产生重复行，因此 count() 不需要把所有主键加载到应用内存。
+        training_total = await training_query.count() if include_training else 0
         inference_total = await inference_query.count() if include_inference else 0
         training_jobs = (
             await training_query.order_by("-finished_at", "-id").limit(fetch_limit)
@@ -219,6 +230,9 @@ class ExperimentResultService:
                 len(images), sum(item["sizeBytes"] for item in images),
             ))
         rows.sort(key=lambda item: item["finishedAt"] or item["submittedAt"], reverse=True)
+        if not is_admin(current_user):
+            for row in rows:
+                row.pop("serverHost", None)
         start = (page_num - 1) * page_size
         return training_total + inference_total, rows[start:start + page_size]
 
@@ -293,7 +307,7 @@ class ExperimentResultService:
                 {
                     "key": str(item.id),
                     "name": item.name,
-                    "path": item.remote_path,
+                    **({"path": item.remote_path} if is_admin(current_user) else {}),
                     "sizeBytes": item.size_bytes,
                 }
                 for item in artifacts
@@ -386,7 +400,8 @@ class ExperimentResultService:
         connection = await training_executor_service._connect()
         try:
             sftp = await connection.start_sftp_client()
-            total_bytes = 0
+            declared_total_bytes = 0
+            actual_total_bytes = 0
             # 可视化产物均为已压缩图片：STORED 免去无谓的 deflate CPU；
             # 写入放线程池，避免大包压缩阻塞事件循环。
             with zipfile.ZipFile(
@@ -395,16 +410,29 @@ class ExperimentResultService:
                 for remote_path, relative in entries:
                     attrs = await sftp.stat(remote_path)
                     size = int(attrs.size or 0)
-                    total_bytes += size
-                    if size > 30 * 1024 * 1024 or total_bytes > 500 * 1024 * 1024:
+                    declared_total_bytes += size
+                    if (
+                        size > 30 * 1024 * 1024
+                        or declared_total_bytes > 500 * 1024 * 1024
+                    ):
                         raise ExperimentResultError("实验结果压缩包超过安全大小限制")
                     async with sftp.open(remote_path, "rb") as stream:
                         # 逐块写入归档，避免单张图片在内存中形成完整副本。
                         with bundle.open(relative, "w") as target:
+                            actual_file_bytes = 0
                             while True:
                                 chunk = await stream.read(1024 * 1024)
                                 if not chunk:
                                     break
+                                actual_file_bytes += len(chunk)
+                                actual_total_bytes += len(chunk)
+                                if (
+                                    actual_file_bytes > 30 * 1024 * 1024
+                                    or actual_total_bytes > 500 * 1024 * 1024
+                                ):
+                                    raise ExperimentResultError(
+                                        "实验结果压缩包超过安全大小限制"
+                                    )
                                 await asyncio.to_thread(target.write, chunk)
         except ExperimentResultError:
             archive.close()
@@ -426,7 +454,13 @@ class ExperimentResultService:
             if attrs.size is not None and attrs.size > maximum:
                 raise ExperimentResultError("实验图片超过在线读取大小限制")
             async with sftp.open(remote_path, "rb") as stream:
-                return await stream.read()
+                content = bytearray()
+                while len(content) <= maximum:
+                    chunk = await stream.read(min(1024 * 1024, maximum + 1 - len(content)))
+                    if not chunk:
+                        return bytes(content)
+                    content.extend(chunk)
+                raise ExperimentResultError("实验图片超过在线读取大小限制")
         except ExperimentResultError:
             raise
         except Exception as exc:

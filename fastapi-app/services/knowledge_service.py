@@ -1,7 +1,5 @@
 """知识库服务 - 文档解析、分块、向量化、ChromaDB 存储与检索"""
 import asyncio
-import fcntl
-import hashlib
 import json
 import logging
 import os
@@ -18,6 +16,7 @@ from typing import Dict, List, Optional
 # 导入移入 chroma_client property，回滚窗口内首次访问自动完成加载。
 from dashscope import TextEmbedding
 
+from common.process_lock import exclusive_file_lock
 from settings import AI_CONFIG
 from .rag.core import (
     AccessPrincipal,
@@ -182,9 +181,6 @@ class KnowledgeService:
         self._artifact_root = Path(resolved_artifact_root)
         self._artifact_repository = artifact_repository
         self._probed_dim = None  # 首次 _get_embeddings 后填充，便于校验
-        # 新向量写入成功、SQL 元数据尚未提交期间保留旧文档快照。以新 doc_id
-        # 为键，避免并发上传时一个请求覆盖另一个请求的回滚信息。
-        self._replacement_snapshots: Dict[str, Dict] = {}
         self.chunk_tokens = int(
             chunk_tokens
             if chunk_tokens is not None
@@ -373,13 +369,8 @@ class KnowledgeService:
         """跨线程、跨进程串行化发布基线检查与指针替换。"""
 
         lock_path = self.artifact_repository.root / ".release.lock"
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with _P1_RELEASE_LOCK, lock_path.open("a+b") as lock_stream:
-            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
+        with _P1_RELEASE_LOCK, exclusive_file_lock(lock_path):
+            yield
 
     @property
     def chroma_client(self):
@@ -392,6 +383,34 @@ class KnowledgeService:
                 path=CHROMA_PATH, settings=ChromaSettings(anonymized_telemetry=False)
             )
         return self._client
+
+    async def aclose(self) -> None:
+        """关闭已惰性创建的向量库客户端，未创建时不触发连接。"""
+        qdrant = self._qdrant_client
+        chroma = self._client
+        self._qdrant_client = None
+        self._qdrant_database = None
+        self._client = None
+        self._collection = None
+        self._collection_name = None
+        self._collection_provider = None
+
+        if qdrant is not None:
+            close = getattr(qdrant, "close", None)
+            if callable(close):
+                await asyncio.to_thread(close)
+        if chroma is not None:
+            close = getattr(chroma, "close", None)
+            if callable(close):
+                await asyncio.to_thread(close)
+            else:
+                # Chroma PersistentClient 的公开 API 在部分版本没有
+                # close；其内部 System.stop 是官方客户端自身使用的
+                # 对称回收路径。
+                system = getattr(chroma, "_system", None)
+                stop = getattr(system, "stop", None)
+                if callable(stop):
+                    await asyncio.to_thread(stop)
 
     @property
     def client(self):
@@ -530,16 +549,6 @@ class KnowledgeService:
     @staticmethod
     def _safe_filename(filename: str) -> str:
         return os.path.basename((filename or "").replace("\\", "/"))
-
-    def convert_to_markdown(self, file_bytes: bytes, filename: str) -> str:
-        """使用 MarkItDown 将上传文件转换为 Markdown。
-
-        这是进入 RAG 后续流程的唯一文档入口：调用方只能把本方法返回的
-        Markdown 交给分块、向量化和 Chroma 存储，避免不同文件格式走不同解析逻辑。
-        使用 convert_stream 而不是 convert，确保用户提供的文件名不会被当作本地路径
-        或 URL 访问。
-        """
-        return self.document_loader.load(file_bytes, filename).text
 
     def prepare_document(
         self,
@@ -695,10 +704,6 @@ class KnowledgeService:
                 for index, chunk in enumerate(prepared["chunks"][:3])
             ],
         }
-
-    def preview_document(self, file_bytes: bytes, filename: str) -> dict:
-        """同步兼容入口；生产 API 使用独立解析进程的异步版本。"""
-        return self._preview_from_prepared(self.prepare_document(file_bytes, filename))
 
     async def preview_document_async(self, file_bytes: bytes, filename: str) -> dict:
         prepared = await self.prepare_document_async(file_bytes, filename)
@@ -1640,409 +1645,6 @@ class KnowledgeService:
                 return False
             return bool(self.index_writer.discard(str(name)))
 
-    def add_document(self, file_bytes: bytes, filename: str) -> dict:
-        source_filename = self._safe_filename(filename)
-        extension = os.path.splitext(source_filename)[1].lower()
-        if extension not in SUPPORTED_DOCUMENT_EXTENSIONS:
-            raise ValueError(f"不支持的文件格式: {extension or '[无扩展名]'}")
-        if not file_bytes:
-            raise ValueError("文件内容为空")
-        content_hash = hashlib.sha256(bytes(file_bytes)).hexdigest()
-
-        prepared = self.prepare_document(file_bytes, source_filename)
-        markdown = prepared["markdown"]
-        if not markdown.strip():
-            raise ValueError("文档内容为空，无法解析")
-
-        chunk_records = prepared["chunks"]
-        if not chunk_records:
-            raise ValueError("文档分块后无有效内容")
-
-        # 旧版本 collection 缺少新契约元数据时，重新上传同名文件应当是“替换该
-        # 文档”，而不是让用户面对无法恢复的配置错误。只有确认 collection 中的
-        # 全部 chunk 都来自同一个文件才自动重置；多文档旧库仍然强制阻断。
-        replaced_existing = False
-        replacement_snapshot = None
-        report = self.validate_embedding_config()
-        if not report["consistent"]:
-            if self._collection_contains_only_filename(source_filename):
-                replacement_snapshot = self._snapshot_and_reset_collection(source_filename)
-                replaced_existing = True
-                logger.warning(
-                    "检测到同名旧知识库，已在上传前重建 collection: filename=%s",
-                    source_filename,
-                )
-            else:
-                self._ensure_consistent_or_raise("add_document")
-        else:
-            existing_snapshot = self._snapshot_filename_records(source_filename)
-            if self._snapshot_is_same_content(existing_snapshot, content_hash):
-                metadata = existing_snapshot["metadatas"][0]
-                return {
-                    "doc_id": metadata["doc_id"],
-                    "chunk_count": len(existing_snapshot["ids"]),
-                    "file_size": len(file_bytes),
-                    "content_format": "markdown",
-                    "content_hash": content_hash,
-                    "replaced_existing": False,
-                    "unchanged": True,
-                    "previous_doc_ids": [metadata["doc_id"]],
-                }
-            if existing_snapshot:
-                self._delete_snapshot_records(existing_snapshot)
-                replacement_snapshot = existing_snapshot
-                replaced_existing = True
-            elif self._reset_empty_collection():
-                logger.info("检测到已定型但为空的 collection，已重建向量 collection")
-
-        chunks = [chunk["content"] for chunk in chunk_records]
-        doc_uuid = None
-        try:
-            embeddings = self._get_embeddings(chunks)
-            if len(embeddings) != len(chunks):
-                raise RuntimeError(
-                    f"Embedding 数量与 Markdown 分块数量不一致："
-                    f"chunks={len(chunks)}, embeddings={len(embeddings)}"
-                )
-            dim = len(embeddings[0]) if embeddings else 0
-            if dim <= 0 or any(len(vector) != dim for vector in embeddings):
-                raise RuntimeError("Embedding 向量维度不一致，已拒绝写入知识库")
-
-            # 维度在第一次成功生成向量后才确定。Chroma 的 HNSW 元数据在 collection
-            # 创建后不可安全地增量修改，因此把维度写在每个 chunk 上，并在写入前/
-            # 校验时严格核对。
-            collection_metadata = dict(getattr(self.collection, "metadata", None) or {})
-            existing_dim = collection_metadata.get("embedding_dimension")
-            if existing_dim is not None:
-                try:
-                    collection_dim = int(existing_dim)
-                except (TypeError, ValueError) as exc:
-                    raise RuntimeError(
-                        f"向量库 collection.embedding_dimension 无效: {existing_dim!r}"
-                    ) from exc
-                if collection_dim != dim:
-                    raise RuntimeError(
-                        f"向量库维度不一致：collection={existing_dim}, actual={dim}"
-                    )
-
-            doc_uuid = uuid.uuid4().hex
-            ids = [f"{doc_uuid}_{i}" for i in range(len(chunks))]
-            metadatas = []
-            for i, chunk in enumerate(chunk_records):
-                metadata = {
-                    "doc_id": doc_uuid,
-                    "filename": source_filename,
-                    "chunk_index": i,
-                    "type": "document",
-                    "content_format": "markdown",
-                    "converter": "markitdown",
-                    "source_extension": os.path.splitext(source_filename)[1].lower(),
-                    "token_count": chunk["token_count"],
-                    "char_start": chunk["start"],
-                    "char_end": chunk["end"],
-                    "paragraph_count": chunk["paragraph_count"],
-                    "embedding_model": self.embedding_model,
-                    "embedding_dim": dim,
-                    "embedding_provider": self.embedding_provider,
-                    "embedding_schema_version": self.embedding_schema_version,
-                    "embedding_normalized": self.embedding_normalized,
-                    "embedding_text_type": "document",
-                    "content_hash": content_hash,
-                    "ingestion_schema_version": INGESTION_SCHEMA_VERSION,
-                }
-                if chunk.get("heading_path"):
-                    metadata["heading_path"] = chunk["heading_path"]
-                if chunk.get("heading_paths"):
-                    metadata["heading_paths"] = chunk["heading_paths"]
-                metadatas.append(metadata)
-
-            try:
-                self._active_vector_store().add(
-                    ids=ids,
-                    embeddings=embeddings,
-                    documents=chunks,
-                    metadatas=metadatas,
-                )
-            except Exception as exc:
-                error_text = str(exc).lower()
-                if "dimension" in error_text and "embedding" in error_text:
-                    raise RuntimeError(
-                        "Chroma 向量维度与当前嵌入模型不一致，已拒绝写入；"
-                        "请重启后端后重试，空 collection 会自动重建"
-                    ) from exc
-                raise
-        except Exception:
-            if replacement_snapshot is not None:
-                try:
-                    if doc_uuid and replacement_snapshot.get("scope") != "collection":
-                        self.delete_document(doc_uuid)
-                    self._restore_replacement_snapshot(replacement_snapshot)
-                except Exception as restore_exc:
-                    logger.exception("旧知识库恢复失败: filename=%s", source_filename)
-                    raise RuntimeError(
-                        "新文档构建失败，且旧知识库恢复失败，请立即检查 Chroma 目录"
-                    ) from restore_exc
-            raise
-
-        if replacement_snapshot is not None:
-            self._replacement_snapshots[doc_uuid] = replacement_snapshot
-
-        return {
-            "doc_id": doc_uuid,
-            "chunk_count": len(chunks),
-            "file_size": len(file_bytes),
-            "content_format": "markdown",
-            "content_hash": content_hash,
-            "replaced_existing": replaced_existing,
-            "unchanged": False,
-            "previous_doc_ids": self._snapshot_doc_ids(replacement_snapshot),
-        }
-
-    def snapshot_document(self, doc_id: str, expected_count: int = None) -> dict:
-        """删除前建立文档快照，并在数量不符时保持索引不变。"""
-        snapshot = self._snapshot_records(where={"doc_id": doc_id})
-        actual_count = len(snapshot["ids"]) if snapshot else 0
-        if expected_count is not None and actual_count != int(expected_count):
-            raise ValueError(
-                f"向量分块数量不一致：expected={expected_count}, actual={actual_count}"
-            )
-        return snapshot or self._empty_record_snapshot()
-
-    def restore_document_snapshot(self, snapshot: dict) -> None:
-        """在 SQL 删除失败时恢复已经删除的 Chroma 文档。"""
-        self._restore_record_snapshot(snapshot)
-
-    def delete_document(self, doc_id: str, expected_count: int = None) -> int:
-        """预检数量后删除文档分块，并返回实际删除数量。"""
-        results = self.collection.get(where={"doc_id": doc_id}, include=[])
-        ids = list(results.get("ids") or [])
-        if expected_count is not None and len(ids) != int(expected_count):
-            raise ValueError(
-                f"向量分块数量不一致：expected={expected_count}, actual={len(ids)}"
-            )
-        if ids:
-            self.collection.delete(ids=ids)
-        return len(ids)
-
-    @staticmethod
-    def _empty_record_snapshot() -> dict:
-        return {
-            "scope": "records",
-            "ids": [],
-            "embeddings": None,
-            "documents": [],
-            "metadatas": [],
-        }
-
-    def _snapshot_records(self, *, where: dict) -> Optional[dict]:
-        """读取一组 Chroma 记录的完整快照，但不修改索引。"""
-        col = self.collection
-        if not hasattr(col, "get"):
-            return None
-        data = col.get(
-            where=where,
-            include=["embeddings", "documents", "metadatas"],
-        )
-        ids = list(data.get("ids") or [])
-        if not ids:
-            return None
-        return {
-            "scope": "records",
-            "ids": ids,
-            "embeddings": data.get("embeddings"),
-            "documents": list(data.get("documents") or []),
-            "metadatas": list(data.get("metadatas") or []),
-        }
-
-    def _snapshot_filename_records(self, source_filename: str) -> Optional[dict]:
-        return self._snapshot_records(where={"filename": source_filename})
-
-    @staticmethod
-    def _snapshot_doc_ids(snapshot: Optional[dict]) -> List[str]:
-        if not snapshot:
-            return []
-        doc_ids = []
-        for metadata in snapshot.get("metadatas") or []:
-            doc_id = (metadata or {}).get("doc_id")
-            if doc_id and doc_id not in doc_ids:
-                doc_ids.append(doc_id)
-        return doc_ids
-
-    @classmethod
-    def _snapshot_is_same_content(cls, snapshot: Optional[dict], content_hash: str) -> bool:
-        """仅在哈希与入库管线版本都一致时判定为重复上传。"""
-        if not snapshot or not snapshot.get("ids"):
-            return False
-        metadatas = snapshot.get("metadatas") or []
-        doc_ids = cls._snapshot_doc_ids(snapshot)
-        hashes = {(metadata or {}).get("content_hash") for metadata in metadatas}
-        ingestion_versions = {
-            (metadata or {}).get("ingestion_schema_version") for metadata in metadatas
-        }
-        return (
-            len(metadatas) == len(snapshot["ids"])
-            and len(doc_ids) == 1
-            and hashes == {content_hash}
-            and ingestion_versions == {INGESTION_SCHEMA_VERSION}
-        )
-
-    def _delete_snapshot_records(self, snapshot: dict) -> None:
-        ids = list(snapshot.get("ids") or [])
-        if ids:
-            self.collection.delete(ids=ids)
-
-    def _restore_record_snapshot(self, snapshot: dict) -> None:
-        ids = list(snapshot.get("ids") or [])
-        if not ids:
-            return
-        embeddings = snapshot.get("embeddings")
-        documents = list(snapshot.get("documents") or [])
-        metadatas = list(snapshot.get("metadatas") or [])
-        for start in range(0, len(ids), 100):
-            end = start + 100
-            batch_embeddings = embeddings[start:end] if embeddings is not None else None
-            if hasattr(batch_embeddings, "tolist"):
-                batch_embeddings = batch_embeddings.tolist()
-            self.collection.add(
-                ids=ids[start:end],
-                embeddings=batch_embeddings,
-                documents=documents[start:end],
-                metadatas=metadatas[start:end],
-            )
-
-    def _restore_replacement_snapshot(self, snapshot: dict) -> None:
-        if snapshot.get("scope") == "collection":
-            self._restore_collection_snapshot(snapshot)
-        else:
-            self._restore_record_snapshot(snapshot)
-
-    def _collection_contains_only_filename(self, source_filename: str) -> bool:
-        """判断旧 collection 是否只包含本次要重新上传的同一个文件。"""
-        names = [c.name for c in self.client.list_collections()]
-        if DOC_COLLECTION not in names:
-            return False
-
-        col = self.client.get_collection(name=DOC_COLLECTION)
-        count = col.count()
-        if count == 0:
-            return True
-
-        data = col.get(include=["metadatas"])
-        metadatas = list(data.get("metadatas") or [])
-        if len(metadatas) != count:
-            return False
-        return all(
-            isinstance(metadata, dict)
-            and metadata.get("filename") == source_filename
-            for metadata in metadatas
-        )
-
-    def _reset_empty_collection(self) -> bool:
-        """重建空 collection，清除 Chroma 已经推断出的旧向量维度。
-
-        Chroma 会在第一次写入时固定 collection 的 embedding dimension；删除全部
-        chunk 不会解除这个约束。因此一个看似为空、但曾写入过 2 维测试向量的
-        collection 仍然不能接收生产模型的 1536 维向量，只能删除并重新创建。
-        """
-        # 测试替身可能通过 _collection 注入而没有完整的 Chroma API；真实 collection
-        # 都有 count 方法，避免兼容测试链路时误触碰工作区持久化库。
-        if self._collection is not None and not hasattr(self._collection, "count"):
-            return False
-
-        names = [c.name for c in self.client.list_collections()]
-        if DOC_COLLECTION not in names:
-            return False
-        existing = self.client.get_collection(name=DOC_COLLECTION)
-        if existing.count() != 0:
-            return False
-
-        self.client.delete_collection(name=DOC_COLLECTION)
-        self._collection = None
-        self._probed_dim = None
-        self.client.get_or_create_collection(
-            name=DOC_COLLECTION,
-            metadata={
-                **BASE_COLLECTION_METADATA,
-                "embedding_model": self.embedding_model,
-                "embedding_provider": self.embedding_provider,
-                "embedding_schema_version": self.embedding_schema_version,
-                "embedding_normalized": self.embedding_normalized,
-            },
-        )
-        return True
-
-    def _snapshot_and_reset_collection(self, source_filename: str) -> dict:
-        """为同名旧文档建立内存快照后重建空 collection。
-
-        只有 ``_collection_contains_only_filename`` 已确认没有其他文件时才允许
-        调用。快照用于新文件转换/嵌入失败时恢复旧索引，避免上传失败造成数据丢失。
-        """
-        if not self._collection_contains_only_filename(source_filename):
-            raise RuntimeError(
-                "旧知识库包含其他文档，不能自动清空；请先删除或完整重建知识库"
-            )
-
-        old = self.client.get_collection(name=DOC_COLLECTION)
-        data = old.get(include=["embeddings", "documents", "metadatas"])
-        snapshot = {
-            "scope": "collection",
-            "metadata": dict(old.metadata or {}),
-            "ids": list(data.get("ids") or []),
-            "embeddings": data.get("embeddings"),
-            "documents": list(data.get("documents") or []),
-            "metadatas": list(data.get("metadatas") or []),
-        }
-        self.client.delete_collection(name=DOC_COLLECTION)
-        self._collection = None
-        self._probed_dim = None
-        return snapshot
-
-    def _restore_collection_snapshot(self, snapshot: dict) -> None:
-        """恢复 ``_snapshot_and_reset_collection`` 产生的旧 collection。"""
-        names = [c.name for c in self.client.list_collections()]
-        if DOC_COLLECTION in names:
-            self.client.delete_collection(name=DOC_COLLECTION)
-
-        restored = self.client.get_or_create_collection(
-            name=DOC_COLLECTION,
-            metadata=snapshot["metadata"],
-        )
-        ids = snapshot.get("ids") or []
-        embeddings = snapshot.get("embeddings")
-        documents = snapshot.get("documents") or []
-        metadatas = snapshot.get("metadatas") or []
-        if ids:
-            for start in range(0, len(ids), 100):
-                end = start + 100
-                batch_embeddings = embeddings[start:end] if embeddings is not None else None
-                if hasattr(batch_embeddings, "tolist"):
-                    batch_embeddings = batch_embeddings.tolist()
-                restored.add(
-                    ids=ids[start:end],
-                    embeddings=batch_embeddings,
-                    documents=documents[start:end],
-                    metadatas=metadatas[start:end],
-                )
-        self._collection = restored
-        if embeddings is not None and len(embeddings) > 0:
-            self._probed_dim = len(embeddings[0])
-
-    def rollback_replacement(self, doc_id: str) -> bool:
-        """在 SQL 元数据提交失败时恢复最近一次同名替换。"""
-        snapshot = self._replacement_snapshots.pop(doc_id, None)
-        if snapshot is None:
-            return False
-        # 新版本可能已经写入；先移除新 doc_id，再恢复旧版本。collection 级快照
-        # 会整体重建，因此无需单独删除。
-        if snapshot.get("scope") != "collection":
-            self.delete_document(doc_id)
-        self._restore_replacement_snapshot(snapshot)
-        return True
-
-    def complete_replacement(self, doc_id: str) -> None:
-        """SQL 元数据提交成功后释放最近一次替换的内存快照。"""
-        self._replacement_snapshots.pop(doc_id, None)
-
     def migrate_to_cosine(self, *, force: bool = False, keep_backup: bool = False) -> dict:
         """一次性迁移：把 collection 重建为 cosine 距离度量。
 
@@ -2390,7 +1992,8 @@ class KnowledgeService:
             return {
                 str(doc_id)
                 for doc_id in manifest.get("document_ids") or []
-                if policy.is_allowed(access_policies.get(str(doc_id)) or {}, principal)
+                if str(doc_id) in access_policies
+                and policy.is_allowed(access_policies[str(doc_id)], principal)
             }
 
         # P1 前历史索引没有 Manifest；只在该兼容分支反读 metadata。

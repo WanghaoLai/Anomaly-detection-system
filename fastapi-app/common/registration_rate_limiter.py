@@ -99,9 +99,4 @@ class RegistrationRateLimiter:
                         raise
                     await asyncio.sleep(0)
 
-    async def record_registration(self, client_ip: str) -> None:
-        """兼容原内部调用；额度必须在注册尝试前占用。"""
-        await self.consume(client_ip)
-
-
 registration_rate_limiter = RegistrationRateLimiter()

@@ -69,9 +69,9 @@ class CatalogInvariantTests(unittest.IsolatedAsyncioTestCase):
         page = await select_dataset_page(
             name="",
             serverId="primary",
-            userId=0,
             pageNum=1,
             pageSize=5,
+            current_user=ADMIN,
         )
         self.assertEqual(page.data["total"], 1)
         self.assertEqual(page.data["list"][0]["server_id"], "primary")

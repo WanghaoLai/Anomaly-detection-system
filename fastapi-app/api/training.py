@@ -1,4 +1,4 @@
-"""阶段 2/3 训练任务管理、详情与 SSE 实时监控 API。"""
+"""训练任务创建、状态查询、详情与实时日志接口。"""
 
 import asyncio
 import json
@@ -12,6 +12,7 @@ from starlette.responses import StreamingResponse
 
 from common.auth import get_current_user
 from common.result import PageInfo, Result
+from common.response_visibility import admin_only_fields, is_admin
 from models import (
     Algorithm,
     Dataset,
@@ -35,6 +36,9 @@ router = APIRouter(
     dependencies=[Depends(get_current_user)],
 )
 logger = logging.getLogger(__name__)
+MAX_DETAIL_EVENTS = 500
+MAX_DETAIL_METRICS = 1000
+MAX_STREAM_EVENT_BATCH = 200
 
 
 class TrainingJobCreate(BaseModel):
@@ -61,6 +65,7 @@ def _job_data(
     job: TrainingJob,
     algorithm_name: str | None = None,
     dataset_name: str | None = None,
+    current_user: dict | None = None,
 ) -> dict[str, Any]:
     try:
         server = gpu_server_registry.public_identity(job.server_id)
@@ -70,7 +75,7 @@ def _job_data(
             "server_name": "未配置的服务器",
             "server_host": "--",
         }
-    return {
+    return admin_only_fields({
         "id": job.id,
         "jobNo": job.job_no,
         "ownerId": job.owner_id,
@@ -96,6 +101,8 @@ def _job_data(
         "currentEpoch": job.current_epoch,
         "totalEpochs": job.total_epochs,
         "timeoutSeconds": job.timeout_seconds,
+        "stopRequestedAt": job.stop_requested_at,
+        "forceKillSentAt": job.force_kill_sent_at,
         "cleanupStatus": job.cleanup_status,
         "cleanedAt": job.cleaned_at,
         "reconcileFailures": job.reconcile_failures,
@@ -105,7 +112,7 @@ def _job_data(
         "startedAt": job.started_at,
         "finishedAt": job.finished_at,
         "lastReconciledAt": job.last_reconciled_at,
-    }
+    }, current_user, {"serverHost", "remoteRunDir", "runtimeSnapshot"})
 
 
 async def _accessible_job(job_id: int, current_user: dict) -> TrainingJob:
@@ -124,6 +131,7 @@ async def _accessible_job(job_id: int, current_user: dict) -> TrainingJob:
 @router.get("/options")
 async def training_options(
     server_id: str = Query(default="", alias="serverId", max_length=32),
+    current_user: dict = Depends(get_current_user),
 ):
     try:
         selected = gpu_server_registry.public_identity(server_id)
@@ -172,13 +180,18 @@ async def training_options(
             "resourceSpec": info.resource_spec_json,
             "datasetRequirement": info.dataset_requirement_json,
         })
-    return Result.success({
-        "servers": gpu_server_registry.public_options(),
-        "selectedServer": {
+    servers = [
+        admin_only_fields(item, current_user, {"host"})
+        for item in gpu_server_registry.public_options()
+    ]
+    selected_server = admin_only_fields({
             "id": selected["server_id"],
             "name": selected["server_name"],
             "host": selected["server_host"],
-        },
+        }, current_user, {"host"})
+    return Result.success({
+        "servers": servers,
+        "selectedServer": selected_server,
         "algorithms": algorithm_items,
         "datasets": dataset_items,
         "gpuOptions": (
@@ -233,7 +246,7 @@ async def create_job(
         job = await TrainingJob.get(id=job.id)
     except Exception:
         logger.exception("训练任务 %s 已提交，但即时调度或状态刷新失败", job.id)
-    return Result.success(_job_data(job))
+    return Result.success(_job_data(job, current_user=current_user))
 
 
 @router.get("/jobs")
@@ -278,6 +291,7 @@ async def list_jobs(
                 job,
                 algorithm_names.get(job.algorithm_id),
                 dataset_names.get(job.dataset_id),
+                current_user,
             )
             for job in jobs
         ],
@@ -297,7 +311,7 @@ async def get_job(
         except TrainingExecutorError:
             pass
     elif refresh and job.remote_run_dir and not job.log_offset:
-        # 阶段 1/2 的历史任务首次打开时回填阶段 3 日志与曲线。
+        # 历史任务首次打开时补齐远端日志与指标。
         try:
             job = await training_executor_service.sync_job_output(job)
         except TrainingExecutorError:
@@ -309,8 +323,14 @@ async def get_job(
             pass
     algorithm = await Algorithm.get_or_none(id=job.algorithm_id)
     dataset = await Dataset.get_or_none(id=job.dataset_id)
-    events = await TrainingEvent.filter(job_id=job.id).order_by("sequence")
-    metrics = await TrainingMetric.filter(job_id=job.id).order_by("id")
+    events = await TrainingEvent.filter(job_id=job.id).order_by(
+        "-sequence"
+    ).limit(MAX_DETAIL_EVENTS)
+    events.reverse()
+    metrics = await TrainingMetric.filter(job_id=job.id).order_by(
+        "-id"
+    ).limit(MAX_DETAIL_METRICS)
+    metrics.reverse()
     artifacts = await TrainingArtifact.filter(job_id=job.id).order_by(
         "artifact_type",
         "id",
@@ -323,6 +343,7 @@ async def get_job(
         job,
         algorithm.name if algorithm else None,
         dataset.name if dataset else None,
+        current_user,
     )
     data.update({
         "events": [
@@ -330,7 +351,7 @@ async def get_job(
                 "sequence": event.sequence,
                 "type": event.event_type,
                 "message": event.message,
-                "payload": event.payload_json,
+                "payload": event.payload_json if is_admin(current_user) else None,
                 "createdAt": event.created_at,
             }
             for event in events
@@ -350,7 +371,7 @@ async def get_job(
                 "type": artifact.artifact_type,
                 "role": artifact.artifact_role,
                 "name": artifact.name,
-                "remotePath": artifact.remote_path,
+                **({"remotePath": artifact.remote_path} if is_admin(current_user) else {}),
                 "sizeBytes": artifact.size_bytes,
                 "downloadable": artifact.downloadable,
             }
@@ -374,7 +395,7 @@ async def get_job(
                 "action": audit.action,
                 "result": audit.result,
                 "message": audit.message,
-                "payload": audit.payload_json,
+                "payload": audit.payload_json if is_admin(current_user) else None,
                 "createdAt": audit.created_at,
             }
             for audit in audits
@@ -383,15 +404,20 @@ async def get_job(
     return Result.success(data)
 
 
-async def _stream_state(job: TrainingJob) -> dict[str, Any]:
+async def _stream_state(
+    job: TrainingJob,
+    current_user: dict | None = None,
+) -> dict[str, Any]:
     metrics = await TrainingMetric.filter(job_id=job.id).order_by(
-        "metric_name",
-        "epoch",
-        "id",
-    )
-    events = await TrainingEvent.filter(job_id=job.id).order_by("sequence")
+        "-id"
+    ).limit(MAX_DETAIL_METRICS)
+    metrics.reverse()
+    events = await TrainingEvent.filter(job_id=job.id).order_by(
+        "-sequence"
+    ).limit(MAX_DETAIL_EVENTS)
+    events.reverse()
     return {
-        **_job_data(job),
+        **_job_data(job, current_user=current_user),
         "metrics": [
             {
                 "name": metric.metric_name,
@@ -406,7 +432,7 @@ async def _stream_state(job: TrainingJob) -> dict[str, Any]:
                 "sequence": event.sequence,
                 "type": event.event_type,
                 "message": event.message,
-                "payload": event.payload_json,
+                "payload": event.payload_json if is_admin(current_user) else None,
                 "createdAt": event.created_at,
             }
             for event in events
@@ -442,7 +468,7 @@ async def stream_job(
         cursor = after_log_id
         # 事件/指标在服务端累积缓存：DB 查询走增量与降频，但对前端仍发送
         # 全量数组（mergeStreamState 用整体替换语义合并 state 事件）。
-        seed = await _stream_state(await TrainingJob.get(id=job.id))
+        seed = await _stream_state(await TrainingJob.get(id=job.id), current_user)
         cached_events = list(seed["events"])
         cached_metrics = list(seed["metrics"])
         last_event_sequence = (
@@ -494,18 +520,22 @@ async def stream_job(
             new_events = await TrainingEvent.filter(
                 job_id=job.id,
                 sequence__gt=last_event_sequence,
-            ).order_by("sequence")
+            ).order_by("sequence").limit(MAX_STREAM_EVENT_BATCH)
             if new_events:
                 cached_events.extend(
                     {
                         "sequence": event.sequence,
                         "type": event.event_type,
                         "message": event.message,
-                        "payload": event.payload_json,
+                        "payload": (
+                            event.payload_json if is_admin(current_user) else None
+                        ),
                         "createdAt": event.created_at,
                     }
                     for event in new_events
                 )
+                if len(cached_events) > MAX_DETAIL_EVENTS:
+                    cached_events = cached_events[-MAX_DETAIL_EVENTS:]
                 last_event_sequence = new_events[-1].sequence
 
             # 指标查询降频：每 5 轮或任务进入终态时刷新一次。
@@ -519,15 +549,15 @@ async def stream_job(
                         "epoch": metric.epoch,
                         "step": metric.step,
                     }
-                    for metric in await TrainingMetric.filter(
+                    for metric in reversed(await TrainingMetric.filter(
                         job_id=job.id
-                    ).order_by("metric_name", "epoch", "id")
+                    ).order_by("-id").limit(MAX_DETAIL_METRICS))
                 ]
                 if fresh_metrics != cached_metrics:
                     cached_metrics = fresh_metrics
 
             state = {
-                **_job_data(current),
+                **_job_data(current, current_user=current_user),
                 "metrics": cached_metrics,
                 "events": cached_events,
             }
@@ -571,7 +601,7 @@ async def cancel_job(
             current_user,
             "用户取消排队任务" if was_queued else "用户请求停止运行中的训练任务",
         )
-        return Result.success(_job_data(job))
+        return Result.success(_job_data(job, current_user=current_user))
     except TrainingExecutorError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -592,7 +622,7 @@ async def stop_job(
             current_user,
             "用户请求停止训练",
         )
-        return Result.success(_job_data(job))
+        return Result.success(_job_data(job, current_user=current_user))
     except TrainingExecutorError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -618,7 +648,9 @@ async def retry_job(
             {"new_job_id": job.id},
         )
         await training_executor_service.dispatch_queued_jobs()
-        return Result.success(_job_data(await TrainingJob.get(id=job.id)))
+        return Result.success(_job_data(
+            await TrainingJob.get(id=job.id), current_user=current_user
+        ))
     except TrainingExecutorError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -633,7 +665,7 @@ async def archive_job(
     job = await _accessible_job(job_id, current_user)
     try:
         archived = await training_executor_service.archive_job(job, current_user)
-        return Result.success(_job_data(archived))
+        return Result.success(_job_data(archived, current_user=current_user))
     except TrainingExecutorError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -651,7 +683,7 @@ async def restore_job(
             job,
             current_user,
         )
-        return Result.success(_job_data(restored))
+        return Result.success(_job_data(restored, current_user=current_user))
     except TrainingExecutorError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -751,6 +783,6 @@ async def cleanup_job(
             job,
             current_user,
         )
-        return Result.success(_job_data(cleaned))
+        return Result.success(_job_data(cleaned, current_user=current_user))
     except TrainingExecutorError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -25,6 +25,8 @@ class InferenceCreateSemanticsTests(unittest.IsolatedAsyncioTestCase):
             assigned_gpu=None,
             exit_code=None,
             failure_reason=None,
+            stop_requested_at=None,
+            force_kill_sent_at=None,
             submitted_at=None,
             started_at=None,
             finished_at=None,
@@ -65,6 +67,7 @@ class InferenceCreateSemanticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.code, "200")
         self.assertEqual(result.data["id"], 42)
         self.assertEqual(result.data["status"], "QUEUED")
+        self.assertNotIn("serverHost", result.data)
 
 
 if __name__ == "__main__":

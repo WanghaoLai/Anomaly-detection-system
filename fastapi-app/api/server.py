@@ -1,5 +1,6 @@
 from common.auth import get_current_admin, get_current_user
 from common.result import Result
+from common.response_visibility import admin_only_fields
 from fastapi import APIRouter, Depends, HTTPException, Query
 from services.gpu_server_service import (
     GpuServerError,
@@ -18,9 +19,12 @@ def _selected_service(server_id: str):
 
 
 @router.get("/servers")
-async def get_servers():
+async def get_servers(current_user: dict = Depends(get_current_user)):
     """返回可选服务器的非敏感信息，不暴露 SSH 凭据或本地密钥路径。"""
-    return Result.success(gpu_server_registry.public_options())
+    return Result.success([
+        admin_only_fields(item, current_user, {"host"})
+        for item in gpu_server_registry.public_options()
+    ])
 
 
 @router.get(
@@ -36,10 +40,19 @@ async def get_configuration_health():
 async def get_server_summary(
     refresh: bool = False,
     server_id: str = Query(default="", alias="serverId", max_length=32),
+    current_user: dict = Depends(get_current_user),
 ):
+    if refresh and current_user.get("role") != "管理员":
+        raise HTTPException(status_code=403, detail="仅管理员可以强制刷新服务器状态")
     try:
         service = _selected_service(server_id)
-        return Result.success(await service.get_summary(force=refresh))
+        summary = await service.get_summary(force=refresh)
+        if current_user.get("role") != "管理员":
+            summary = service.summary_for_user(
+                summary,
+                str(current_user.get("username") or ""),
+            )
+        return Result.success(summary)
     except GpuServerError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -62,6 +75,8 @@ async def get_account_files(
             page=page,
             page_size=page_size,
         )
+        if current_user.get("role") != "管理员":
+            data.pop("absolutePath", None)
         return Result.success(data)
     except GpuServerError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

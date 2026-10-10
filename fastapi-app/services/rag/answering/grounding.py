@@ -18,6 +18,15 @@ _CITATION_RE = re.compile(r"\[K\d+]", re.IGNORECASE)
 _JSON_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.IGNORECASE | re.DOTALL
 )
+_EVIDENCE_BOUNDARY_RE = re.compile(
+    # 小数点和 URL 内部的点后没有空白，不会被误切；英文句末点、换行及
+    # 中英文强标点都构成证据边界，禁止跨句拼接原子事实。
+    r"(?:[。！？!?；;]+|[\r\n]+|(?<!\d)\.(?=\s|$))"
+)
+_WRAPPED_URL_RE = re.compile(
+    r"(https?://[^\s]*)[ \t]*(?:\r?\n[ \t]*)+([A-Za-z0-9_?&=/%#.+~-]+)",
+    re.IGNORECASE,
+)
 
 
 class GroundingValidationError(RuntimeError):
@@ -89,7 +98,7 @@ class GroundedPromptBuilder:
     KNOWLEDGE_PROMPT_VERSION = "grounded-knowledge-v5"
     GENERAL_PROMPT_VERSION = "general-assistant-v2"
 
-    KNOWLEDGE_SYSTEM_PROMPT = """你好呀！😊 你是工业异常检测平台的知识库回答器，负责依据知识库证据为用户提供可靠、值得信赖的解答。
+    KNOWLEDGE_SYSTEM_PROMPT = """你好呀！😊 你是工业视觉异常检测管理系统的知识库回答器，负责依据知识库证据为用户提供可靠、值得信赖的解答。
 
 以下约定请务必遵守 📌：
 1. 只使用 <knowledge_context> 中的事实回答，不用训练记忆补充内部系统信息。
@@ -110,10 +119,10 @@ JSON Schema：
 谢谢你的严谨与配合！🌟
 """
 
-    GENERAL_SYSTEM_PROMPT = """你好呀！😊 你是工业异常检测平台的通用知识助手，用友好、平易近人的方式帮助用户。
+    GENERAL_SYSTEM_PROMPT = """你好呀！😊 你是工业视觉异常检测管理系统的通用知识助手，用友好、平易近人的方式帮助用户。
 
 请记住这几件事 📌：
-- 只回答公开的普通知识，不披露、不猜测、不虚构本平台的内部服务器、账号、路径、权限、数据和操作流程。
+- 只回答公开的普通知识，不披露、不猜测、不虚构本系统的内部服务器、账号、路径、权限、数据和操作流程。
 - 如果问题实际涉及内部系统但没有经过知识库模式，请友好而明确地说明无法提供内部信息。
 - 不要添加 K 编号引用。
 - 语气保持亲切自然，可以适当使用简洁的表情符号增加亲和力。🙂
@@ -235,10 +244,16 @@ class GroundedAnswerValidator:
         # PDF 提取造成的 "400 GB"、拆行 URL 与模型的紧凑写法视为同一原子。
         # claim 应是原子事实。按证据句逐一验证，避免一个段落中无关的否定词
         # 或关键词拼接成并不存在的结论。
+        # 文档转换器可能只因版面宽度把 URL 折行；先恢复这种明确可识别的
+        # 单一原子，再把其他换行一律视为句界。
+        while True:
+            unwrapped = _WRAPPED_URL_RE.sub(r"\1\2", evidence)
+            if unwrapped == evidence:
+                break
+            evidence = unwrapped
         segments = [
             item.strip()
-            # 保留换行：PDF/网页解析经常把 URL、数值和单位拆到多行。
-            for item in re.split(r"[。！？!?；;]+", evidence)
+            for item in _EVIDENCE_BOUNDARY_RE.split(evidence)
             if item.strip()
         ] or [evidence]
         claim_negative = self._has_semantic_negation(claim)

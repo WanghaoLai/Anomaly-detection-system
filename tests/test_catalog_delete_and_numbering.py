@@ -1,6 +1,8 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 BACKEND_DIR = Path(__file__).parents[1] / "fastapi-app"
 sys.path.insert(0, str(BACKEND_DIR))
@@ -21,7 +23,9 @@ from models import (  # noqa: E402
     AlgorithmInfo,
     Conversation,
     Dataset,
+    InferenceJob,
     Message,
+    StoredFile,
     TrainingJob,
     User,
 )
@@ -178,6 +182,79 @@ class UserDeleteGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await Message.filter(
             conversation_id=conversation.id
         ).exists())
+
+    async def test_user_delete_revokes_metadata_and_removes_owned_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            relative_path = "avatars/owned.png"
+            file_path = root / relative_path
+            file_path.parent.mkdir(parents=True)
+            file_path.write_bytes(b"image")
+            await StoredFile.create(
+                id="owned-user-file",
+                category="avatar",
+                relative_path=relative_path,
+                original_name="owned.png",
+                owner_id=self.user.id,
+                owner_role="用户",
+                access_scope="AUTHENTICATED",
+                size_bytes=5,
+            )
+
+            with patch("services.stored_file_service.FILE_UPLOAD_DIR", root):
+                await user_delete(self.user.id)
+
+            self.assertFalse(await StoredFile.filter(id="owned-user-file").exists())
+            self.assertFalse(file_path.exists())
+
+    async def test_delete_failure_rolls_back_chat_and_user_deletes(self):
+        conversation = await Conversation.create(user_id=self.user.id, title="t")
+        message = await Message.create(
+            conversation_id=conversation.id, role="user", content="keep me"
+        )
+
+        class FailingDeleteQuery:
+            def using_db(self, _connection):
+                return self
+
+            async def delete(self):
+                raise RuntimeError("simulated auth-session delete failure")
+
+        with patch(
+            "api.user.AuthSession.filter",
+            return_value=FailingDeleteQuery(),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated"):
+                await user_delete(self.user.id)
+
+        self.assertTrue(await User.filter(id=self.user.id).exists())
+        self.assertTrue(await Conversation.filter(id=conversation.id).exists())
+        self.assertTrue(await Message.filter(id=message.id).exists())
+
+    async def test_stopping_inference_job_blocks_user_delete(self):
+        training = await TrainingJob.create(
+            job_no="guard-source",
+            owner_id=1,
+            owner_role="管理员",
+            algorithm_id=1,
+            dataset_id=1,
+            status="SUCCEEDED",
+            config_json={},
+        )
+        await InferenceJob.create(
+            job_no="guard-inference-stopping",
+            owner_id=self.user.id,
+            owner_role="用户",
+            training_job_id=training.id,
+            status="STOPPING",
+            config_json={},
+        )
+
+        with self.assertRaises(CustomException) as context:
+            await user_delete(self.user.id)
+
+        self.assertIn("进行中的推理任务", str(context.exception))
+        self.assertTrue(await User.filter(id=self.user.id).exists())
 
 
 if __name__ == "__main__":

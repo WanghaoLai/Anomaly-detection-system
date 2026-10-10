@@ -75,7 +75,7 @@
     <el-empty v-if="!state.loading && !state.runs.length" description="当前筛选条件下暂无可视化实验结果" />
     <el-pagination
       v-if="state.total > state.pageSize" class="pagination" background
-      layout="total, prev, pager, next" :total="state.total" :page-size="state.pageSize"
+      layout="prev, pager, next" :total="pageableTotal" :page-size="state.pageSize"
       v-model:current-page="state.pageNum" @current-change="loadRuns"
     />
 
@@ -87,7 +87,7 @@
               {{ state.activeRun.sourceType === 'TRAINING' ? '训练结果' : '推理结果' }}
             </el-tag>
             <h2>{{ state.activeRun.algorithmName }} · {{ state.activeRun.datasetName }}</h2>
-            <span class="drawer-server">{{ state.activeRun.serverName || state.activeRun.serverId }} · {{ state.activeRun.serverHost }}</span>
+            <span class="drawer-server">{{ state.activeRun.serverName || state.activeRun.serverId }}</span>
           </div>
           <el-button
             type="primary"
@@ -152,6 +152,7 @@ const endpoint = (run, suffix = '') => (
   `/experiment-results/runs/${run.sourceType}/${run.id}${suffix}`
 )
 const previewUrls = computed(() => state.images.map(image => imageUrl(state.activeRun, image)))
+const pageableTotal = computed(() => Math.min(state.total, state.pageSize * 200))
 const imageUrl = (run, image) => `${API_BASE_URL}${endpoint(run, `/images/${image.key}`)}`
 const shortNo = value => value ? value.slice(0, 8) : '--'
 const initials = value => String(value || '?').replace(/[^A-Za-z0-9]/g, '').slice(0, 4).toUpperCase() || '?'

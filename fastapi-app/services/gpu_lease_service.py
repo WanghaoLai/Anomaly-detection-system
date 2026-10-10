@@ -10,7 +10,7 @@ from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 
 TRAINING_LEASE_STATUSES = frozenset({"STARTING", "RUNNING", "STOPPING"})
-INFERENCE_LEASE_STATUSES = frozenset({"STARTING", "RUNNING"})
+INFERENCE_LEASE_STATUSES = frozenset({"STARTING", "RUNNING", "STOPPING"})
 
 
 class GpuLeaseError(RuntimeError):

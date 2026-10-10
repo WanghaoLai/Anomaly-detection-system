@@ -263,6 +263,18 @@ class GroundedAnswerValidatorTests(unittest.TestCase):
                 ],
             }, self.packed)
 
+    def test_english_period_prevents_cross_sentence_atom_splicing(self):
+        self.assertFalse(self.validator._supported(
+            "GPU 0 has 24 GB",
+            "GPU 0 is available. GPU 1 has 24 GB.",
+        ))
+
+    def test_newline_prevents_cross_sentence_atom_splicing(self):
+        self.assertFalse(self.validator._supported(
+            "GPU 0 has 24 GB",
+            "GPU 0 is available\nGPU 1 has 24 GB",
+        ))
+
     def test_opposite_permission_claim_is_rejected(self):
         permission_context = ContextPacker(ContextPackingPolicy(
             token_budget=200,

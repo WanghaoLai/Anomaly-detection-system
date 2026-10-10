@@ -36,7 +36,6 @@
             <template #default="scope">
               <div class="cell-stack">
                 <span>{{ scope.row.server_name || scope.row.server_id }}</span>
-                <span class="cell-sub">{{ scope.row.server_host || '--' }}</span>
               </div>
             </template>
           </el-table-column>
@@ -98,7 +97,6 @@
         <el-descriptions-item label="算法编号">{{ detailValue('algorithm_no') }}</el-descriptions-item>
         <el-descriptions-item label="算法名称">{{ detailValue('name') }}</el-descriptions-item>
         <el-descriptions-item label="所属服务器">{{ detailValue('server_name') }}（{{ detailValue('server_id') }}）</el-descriptions-item>
-        <el-descriptions-item label="服务器地址">{{ detailValue('server_host') }}</el-descriptions-item>
         <el-descriptions-item label="算法简称">{{ detailValue('abbreviation') }}</el-descriptions-item>
         <el-descriptions-item label="任务类别">{{ detailValue('task_category') }}</el-descriptions-item>
         <el-descriptions-item label="算法描述" :span="2">{{ detailValue('description') }}</el-descriptions-item>
@@ -134,7 +132,6 @@ import request from "@/utils/request"
 import { ElMessage } from "element-plus"
 
 const data = reactive({
-  user: JSON.parse(localStorage.getItem('system-user') || '{}'),
   name: null,
   pageNum: 1,
   pageSize: 8,
@@ -200,8 +197,7 @@ const load = () => {
     params: {
       pageNum: data.pageNum,
       pageSize: data.pageSize,
-      name: data.name,
-      userId: 0
+      name: data.name
     }
   }).then(res => {
     if (res.code === '200') {

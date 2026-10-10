@@ -71,6 +71,16 @@ class ProductionDeploymentConfigTests(unittest.TestCase):
         self.assertIn("--forwarded-allow-ips=127.0.0.1", service)
         self.assertIn("StateDirectory=anomaly-detection-system", service)
 
+    def test_deployment_metadata_only_declares_the_supported_runtime(self):
+        metadata = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+
+        self.assertNotIn("[tool.vercel]", metadata)
+        self.assertFalse((PROJECT_ROOT / "app.py").exists())
+        self.assertTrue((PROJECT_ROOT / "deploy" / "nginx.conf").is_file())
+        self.assertTrue(
+            (PROJECT_ROOT / "deploy" / "anomaly-detection-system.service").is_file()
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

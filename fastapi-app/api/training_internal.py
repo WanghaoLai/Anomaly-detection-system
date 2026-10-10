@@ -18,6 +18,9 @@ router = APIRouter(
     prefix="/training-internal",
     dependencies=[Depends(get_current_admin)],
 )
+MAX_INTERNAL_EVENTS = 500
+MAX_INTERNAL_METRICS = 1000
+MAX_INTERNAL_ARTIFACTS = 500
 
 
 class Phase1JobCreate(BaseModel):
@@ -47,6 +50,8 @@ def _job_data(job: TrainingJob) -> dict[str, Any]:
         "remoteRunDir": job.remote_run_dir,
         "exitCode": job.exit_code,
         "failureReason": job.failure_reason,
+        "stopRequestedAt": job.stop_requested_at,
+        "forceKillSentAt": job.force_kill_sent_at,
         "runtimeSnapshot": job.runtime_snapshot_json,
         "submittedAt": job.submitted_at,
         "startedAt": job.started_at,
@@ -93,9 +98,23 @@ async def get_job(job_id: int, refresh: bool = True):
         except TrainingExecutorError:
             # 查询仍返回数据库快照，连接异常由 failureReason/后端日志诊断。
             pass
-    events = await TrainingEvent.filter(job_id=job.id).order_by("sequence")
-    metrics = await TrainingMetric.filter(job_id=job.id).order_by("id")
-    artifacts = await TrainingArtifact.filter(job_id=job.id).order_by("id")
+    events = await TrainingEvent.filter(job_id=job.id).order_by(
+        "-sequence"
+    ).limit(MAX_INTERNAL_EVENTS + 1)
+    metrics = await TrainingMetric.filter(job_id=job.id).order_by(
+        "-id"
+    ).limit(MAX_INTERNAL_METRICS + 1)
+    artifacts = await TrainingArtifact.filter(job_id=job.id).order_by(
+        "-id"
+    ).limit(MAX_INTERNAL_ARTIFACTS + 1)
+    truncated = {
+        "events": len(events) > MAX_INTERNAL_EVENTS,
+        "metrics": len(metrics) > MAX_INTERNAL_METRICS,
+        "artifacts": len(artifacts) > MAX_INTERNAL_ARTIFACTS,
+    }
+    events = list(reversed(events[:MAX_INTERNAL_EVENTS]))
+    metrics = list(reversed(metrics[:MAX_INTERNAL_METRICS]))
+    artifacts = list(reversed(artifacts[:MAX_INTERNAL_ARTIFACTS]))
     data = _job_data(job)
     data.update({
         "events": [
@@ -126,6 +145,7 @@ async def get_job(job_id: int, refresh: bool = True):
             }
             for artifact in artifacts
         ],
+        "truncated": truncated,
     })
     return Result.success(data)
 

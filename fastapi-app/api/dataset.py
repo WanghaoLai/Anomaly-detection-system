@@ -1,6 +1,7 @@
 from common.auth import get_current_admin, get_current_user
 from common.exception_handler import CustomException
 from common.result import PageInfo, Result
+from common.response_visibility import admin_only_fields
 from common.sequential_number import next_sequential_number
 from fastapi import APIRouter, Depends, Query
 from models import Dataset, DatasetInfo, TrainingJob
@@ -60,18 +61,6 @@ class DatasetUpdatePydantic(DatasetCreatePydantic):
     id: int = Field(gt=0)
 
 
-class DatasetInfoCreatePydantic(DatasetInfoFields):
-    """兼容历史缺失详情记录的修复入口；唯一约束仍由数据库裁决。"""
-
-    dataset_id: int = Field(alias="datasetId", gt=0)
-    root_directory: str = Field(min_length=1, max_length=500)
-
-
-class DatasetInfoUpdatePydantic(DatasetInfoFields):
-    id: int = Field(gt=0)
-    root_directory: str = Field(min_length=1, max_length=500)
-
-
 def _dataset_info_data(payload: DatasetInfoFields) -> dict:
     return payload.model_dump(
         include={
@@ -107,9 +96,9 @@ def _server_identity_for_response(server_id: str | None) -> dict[str, str]:
 async def select_page(
     name: str = "",
     serverId: str = "",
-    userId: int = 0,
     pageNum: int = Query(1, ge=1),
     pageSize: int = Query(5, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
 ):
     query = Dataset.filter(deleted_at__isnull=True)
     if name:
@@ -125,7 +114,7 @@ async def select_page(
     for dataset in datasets:
         info = dataset.dataset_info
         server = _server_identity_for_response(info.server_id if info else None)
-        result.append({
+        result.append(admin_only_fields({
             "id": dataset.id,
             "dataset_no": dataset.dataset_no,
             "name": dataset.name,
@@ -149,7 +138,7 @@ async def select_page(
             "train_sample_count": info.train_sample_count if info else 0,
             "test_sample_count": info.test_sample_count if info else 0,
             "anomaly_sample_count": info.anomaly_sample_count if info else 0,
-        })
+        }, current_user, {"server_host", "root_directory"}))
     return Result.success(PageInfo(total=total, list=result))
 
 
@@ -240,44 +229,4 @@ async def delete(id: int):
             "该数据集仍被训练任务引用，请先处理相关任务",
             status_code=409,
         ) from exc
-    return Result.success()
-
-
-@router.post("/info/add", dependencies=[Depends(get_current_admin)])
-async def add_info(payload: DatasetInfoCreatePydantic):
-    _validate_server(payload.server_id)
-    if not await Dataset.filter(id=payload.dataset_id).exists():
-        raise CustomException("数据集不存在", status_code=404)
-    try:
-        await DatasetInfo.create(
-            dataset_id=payload.dataset_id,
-            **_dataset_info_data(payload),
-        )
-    except IntegrityError as exc:
-        raise CustomException("数据集详情已存在", status_code=409) from exc
-    return Result.success()
-
-
-@router.put("/info/update", dependencies=[Depends(get_current_admin)])
-async def update_info(payload: DatasetInfoUpdatePydantic):
-    _validate_server(payload.server_id)
-    async with in_transaction() as connection:
-        info = await DatasetInfo.filter(id=payload.id).using_db(
-            connection
-        ).select_for_update().first()
-        if info is None:
-            raise CustomException("数据集详情不存在", status_code=404)
-        if (
-            info.server_id != payload.server_id
-            and await TrainingJob.filter(dataset_id=info.dataset_id).using_db(
-                connection
-            ).exists()
-        ):
-            raise CustomException(
-                "该数据集已被训练任务引用，不能更换所属服务器；请为新服务器新增一条数据集记录",
-                status_code=409,
-            )
-        await DatasetInfo.filter(id=payload.id).using_db(connection).update(
-            **_dataset_info_data(payload)
-        )
     return Result.success()

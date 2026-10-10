@@ -21,7 +21,7 @@
           <el-option
             v-for="server in data.serverOptions"
             :key="server.id"
-            :label="`${server.name} (${server.host})`"
+            :label="`${server.name}`"
             :value="server.id"
           />
         </el-select>
@@ -45,7 +45,6 @@
             <template #default="scope">
               <div class="cell-stack">
                 <span>{{ scope.row.server_name || scope.row.server_id }}</span>
-                <span class="cell-sub">{{ scope.row.server_host || '--' }}</span>
               </div>
             </template>
           </el-table-column>
@@ -131,7 +130,7 @@
             <el-option
               v-for="server in data.serverOptions"
               :key="server.id"
-              :label="`${server.name} (${server.host})`"
+              :label="`${server.name}`"
               :value="server.id"
             />
           </el-select>
@@ -317,7 +316,7 @@ const tableHeight = computed(() =>
 
 const load = () => {
   request.get('/algorithm/selectPage', {
-    params: { pageNum: data.pageNum, pageSize: data.pageSize, name: data.name, serverId: data.serverId, userId: 0 }
+    params: { pageNum: data.pageNum, pageSize: data.pageSize, name: data.name, serverId: data.serverId }
   }).then(res => {
     if (res.code === '200') {
       data.tableData = res.data?.list

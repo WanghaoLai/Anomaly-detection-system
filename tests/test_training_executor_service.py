@@ -13,6 +13,10 @@ from services.training_executor_service import (  # noqa: E402
     _absolute_path,
     _isolated_output_root,
 )
+from services.algorithm_adapters import (  # noqa: E402
+    AlgorithmAdapterError,
+    algorithm_adapter_registry,
+)
 from services.training_log_parser import parse_training_line  # noqa: E402
 from services.training_reliability import (  # noqa: E402
     artifact_descriptor,
@@ -25,22 +29,23 @@ from services.training_reliability import (  # noqa: E402
 class TrainingExecutorServiceTests(unittest.TestCase):
     def setUp(self):
         self.service = TrainingExecutorService()
+        self.adapter = algorithm_adapter_registry.require("PBAS")
 
     def test_rejects_unknown_user_parameter(self):
-        with self.assertRaises(TrainingExecutorError):
-            self.service._validated_parameters({"command": "anything"})
+        with self.assertRaises(AlgorithmAdapterError):
+            self.adapter.validate_parameters({"command": "anything"})
 
     def test_rejects_path_traversal_as_mvtec_class(self):
-        with self.assertRaises(TrainingExecutorError):
-            self.service._validated_parameters({"classes": ["../escape"]})
+        with self.assertRaises(AlgorithmAdapterError):
+            self.adapter.validate_parameters({"classes": ["../escape"]})
 
     def test_rejects_non_string_class_without_leaking_type_error(self):
-        with self.assertRaises(TrainingExecutorError):
-            self.service._validated_parameters({"classes": [{}]})
+        with self.assertRaises(AlgorithmAdapterError):
+            self.adapter.validate_parameters({"classes": [{}]})
 
     def test_rejects_more_than_ten_epochs(self):
-        with self.assertRaises(TrainingExecutorError):
-            self.service._validated_parameters({"epochs": 11})
+        with self.assertRaises(AlgorithmAdapterError):
+            self.adapter.validate_parameters({"epochs": 11})
 
     def test_normalizes_fixed_absolute_path(self):
         self.assertEqual(_absolute_path("/srv/PBAS/./main", "path"), "/srv/PBAS/main")
@@ -80,16 +85,18 @@ class TrainingExecutorServiceTests(unittest.TestCase):
         )
 
     def test_remote_config_uses_only_whitelisted_runtime(self):
-        parameters = self.service._validated_parameters({"classes": ["screw"]})
-        config = self.service._build_remote_config(
-            {
+        parameters = self.adapter.validate_parameters({"classes": ["screw"]})
+        config = self.adapter.build_remote_config(
+            runtime={
                 "conda_env_path": "/envs/pbas",
                 "source_directory": "/srv/PBAS",
                 "entrypoint": "main.py",
             },
-            {"root_directory": "/data/mvtec"},
-            parameters,
-            2,
+            dataset_name="MVTec AD",
+            dataset_runtime={"root_directory": "/data/mvtec"},
+            parameters=parameters,
+            gpu_index=2,
+            output_root=self.service.config["output_root"],
         )
         self.assertEqual(config["runtime"]["python_executable"], "/envs/pbas/bin/python")
         self.assertEqual(config["runtime"]["entrypoint"], "main.py")

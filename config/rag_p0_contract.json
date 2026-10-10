@@ -24,7 +24,7 @@
     "rag_overlap_tokens": 50
   },
   "behavior": {
-    "system_prompt_sha256": "1956ac3f837f46c0ccf06c94c3db644d5e9385f1fb09706a1c553b11afe3c899",
+    "system_prompt_sha256": "1d6a6e6df087c858b655773b28018f7790d46814e94b4ea46f300435eeb3baa0",
     "index_snapshot": {
       "embedding_model": "text-embedding-v2",
       "documents": 1,

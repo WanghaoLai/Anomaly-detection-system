@@ -26,27 +26,42 @@ async def iter_until_disconnected(events, is_disconnected, poll_seconds: float =
     """在下一个生成事件到达前也持续观察 SSE 断连，并取消上游任务。"""
 
     iterator = events.__aiter__()
-    while True:
-        next_event = asyncio.create_task(anext(iterator))
-        disconnected = asyncio.create_task(_wait_disconnected(
-            is_disconnected, poll_seconds
-        ))
-        done, pending = await asyncio.wait(
-            {next_event, disconnected}, return_when=asyncio.FIRST_COMPLETED
-        )
-        for task in pending:
-            task.cancel()
-        if disconnected in done and disconnected.result():
-            next_event.cancel()
+    try:
+        while True:
+            next_event = asyncio.create_task(anext(iterator))
+            disconnected = asyncio.create_task(_wait_disconnected(
+                is_disconnected, poll_seconds
+            ))
+            tasks = {next_event, disconnected}
             try:
-                await next_event
-            except (asyncio.CancelledError, StopAsyncIteration):
-                pass
-            raise asyncio.CancelledError("SSE client disconnected")
-        try:
-            yield next_event.result()
-        except StopAsyncIteration:
-            return
+                done, pending = await asyncio.wait(
+                    tasks, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                # asyncio.wait 本身被取消时，两个子任务也必须
+                # 显式取消并等待，否则会留下 pending Task。
+                if not all(task.done() for task in tasks):
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if disconnected in done and disconnected.result():
+                if not next_event.done():
+                    next_event.cancel()
+                    await asyncio.gather(next_event, return_exceptions=True)
+                raise asyncio.CancelledError("SSE client disconnected")
+            try:
+                yield next_event.result()
+            except StopAsyncIteration:
+                return
+    finally:
+        close = getattr(iterator, "aclose", None)
+        if callable(close):
+            await close()
 
 
 async def _wait_disconnected(is_disconnected, poll_seconds: float) -> bool:

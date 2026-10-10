@@ -106,7 +106,7 @@
             type="textarea"
             :rows="2"
             placeholder="输入您的问题... (Enter 发送，Ctrl+Enter 换行)"
-            @keydown.enter.exact.prevent="sendMessage"
+            @keydown="handleMessageKeydown"
           />
           <el-button class="send-btn" type="primary" :disabled="!data.inputMessage.trim() || data.loading" @click="sendMessage">
             <el-icon><Promotion /></el-icon>发送
@@ -118,16 +118,29 @@
 </template>
 
 <script setup>
-import { reactive, ref, nextTick, onMounted } from 'vue'
+import { reactive, ref, nextTick, onMounted, onUnmounted } from 'vue'
 import { Plus, Delete, ChatDotRound, Collection, Monitor, Promotion } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request, { authenticatedFetch } from '@/utils/request'
+import { loadAuthenticatedUser } from '@/utils/auth'
+import { shouldSendMessageOnEnter } from '@/utils/chatKeyboard'
+import { createAbortableStreamSlot, createExclusiveActionGate } from '@/utils/chatLifecycle'
+import {
+  createConversationRequestGate,
+  failStreamMessage,
+  patchStreamMessage
+} from '@/utils/conversationState'
 import { renderMarkdown } from '@/utils/markdown'
 
 const messagesContainer = ref(null)
+const conversationSwitchGate = createConversationRequestGate()
+const olderMessagesGate = createConversationRequestGate()
+const sendGate = createExclusiveActionGate()
+const streamSlot = createAbortableStreamSlot()
+const abortActiveStream = (conversationId = null) => streamSlot.abort(conversationId)
 
 const data = reactive({
-  user: JSON.parse(localStorage.getItem('system-user') || '{}'),
+  user: loadAuthenticatedUser(),
   conversations: [],
   hasMoreConversations: false,
   nextConversationAt: null,
@@ -214,6 +227,8 @@ const createConversation = async () => {
     const res = await request.post('/admin/chat/conversation', { title: '新对话' })
     if (res.code !== '200' || !res.data?.id) throw new Error('创建会话失败')
     await loadConversations()
+    conversationSwitchGate.invalidate()
+    olderMessagesGate.invalidate()
     data.currentConversation = res.data.id
     data.messages = []
     data.hasMoreMessages = false
@@ -226,30 +241,47 @@ const createConversation = async () => {
 }
 
 const switchConversation = async (conversationId) => {
+  if (conversationId !== data.currentConversation) abortActiveStream()
+  const requestToken = conversationSwitchGate.begin(conversationId)
+  olderMessagesGate.invalidate()
   data.currentConversation = conversationId
+  data.messages = []
+  data.hasMoreMessages = false
+  data.nextBeforeId = null
+  data.loadingHistory = false
   try {
     const res = await request.get(`/admin/chat/messages/${conversationId}`)
-    if (res.code === '200') {
+    if (
+      res.code === '200' &&
+      conversationSwitchGate.isCurrent(requestToken, data.currentConversation)
+    ) {
       data.messages = res.data?.items || []
       data.hasMoreMessages = res.data?.hasMore === true
       data.nextBeforeId = res.data?.nextBeforeId || null
       scrollToBottom()
     }
   } catch (error) {
-    ElMessage.error('加载消息失败')
+    if (conversationSwitchGate.isCurrent(requestToken, data.currentConversation)) {
+      ElMessage.error('加载消息失败')
+    }
   }
 }
 
 const loadOlderMessages = async () => {
   if (!data.currentConversation || !data.hasMoreMessages || data.loadingHistory) return
+  const conversationId = data.currentConversation
+  const requestToken = olderMessagesGate.begin(conversationId)
   data.loadingHistory = true
   const container = messagesContainer.value
   const previousHeight = container?.scrollHeight || 0
   try {
-    const res = await request.get(`/admin/chat/messages/${data.currentConversation}`, {
+    const res = await request.get(`/admin/chat/messages/${conversationId}`, {
       params: { beforeId: data.nextBeforeId, pageSize: 50 }
     })
-    if (res.code === '200') {
+    if (
+      res.code === '200' &&
+      olderMessagesGate.isCurrent(requestToken, data.currentConversation)
+    ) {
       data.messages = [...(res.data?.items || []), ...data.messages]
       data.hasMoreMessages = res.data?.hasMore === true
       data.nextBeforeId = res.data?.nextBeforeId || null
@@ -257,9 +289,13 @@ const loadOlderMessages = async () => {
       if (container) container.scrollTop += container.scrollHeight - previousHeight
     }
   } catch {
-    ElMessage.error('加载更早消息失败')
+    if (olderMessagesGate.isCurrent(requestToken, data.currentConversation)) {
+      ElMessage.error('加载更早消息失败')
+    }
   } finally {
-    data.loadingHistory = false
+    if (olderMessagesGate.isCurrent(requestToken, data.currentConversation)) {
+      data.loadingHistory = false
+    }
   }
 }
 
@@ -270,6 +306,9 @@ const deleteConversation = async (conversationId) => {
     if (res.code === '200') {
       ElMessage.success('删除成功')
       if (data.currentConversation === conversationId) {
+        abortActiveStream(conversationId)
+        conversationSwitchGate.invalidate()
+        olderMessagesGate.invalidate()
         data.currentConversation = null
         data.messages = []
         data.hasMoreMessages = false
@@ -283,25 +322,32 @@ const deleteConversation = async (conversationId) => {
 }
 
 const sendMessage = async () => {
-  if (!data.inputMessage.trim() || data.loading) return
-  if (!data.currentConversation && !await createConversation()) return
-
-  const userMessage = data.inputMessage.trim()
-  data.inputMessage = ''
-  data.messages.push({ role: 'user', content: userMessage })
-  scrollToBottom()
-
+  if (!data.inputMessage.trim() || !sendGate.acquire()) return
   data.loading = true
-  data.messages.push({ role: 'assistant', content: '' })
+  let conversationId = data.currentConversation
+  let streamId = null
+  let controller = null
 
   try {
+    if (!conversationId) conversationId = await createConversation()
+    if (!conversationId) return
+
+    const userMessage = data.inputMessage.trim()
+    streamId = `${conversationId}:${Date.now()}:${Math.random()}`
+    data.inputMessage = ''
+    data.messages.push({ role: 'user', content: userMessage })
+    data.messages.push({ role: 'assistant', content: '', streamId })
+    scrollToBottom()
+
+    controller = streamSlot.start(conversationId)
     const response = await authenticatedFetch('/admin/chat/send', {
       method: 'POST',
       credentials: 'include',
+      signal: controller.signal,
       headers: {
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ conversation_id: data.currentConversation, message: userMessage })
+      body: JSON.stringify({ conversation_id: conversationId, message: userMessage })
     })
 
     if (!response.ok) {
@@ -331,16 +377,15 @@ const sendMessage = async () => {
           const sseData = JSON.parse(dataLines.join('\n'))
           if (sseData.content) {
             assistantMessage += sseData.content
-            const lastMsg = data.messages[data.messages.length - 1]
-            if (lastMsg?.role === 'assistant') lastMsg.content = assistantMessage
-            scrollToBottom()
+            if (patchStreamMessage(data.messages, streamId, { content: assistantMessage })) {
+              scrollToBottom()
+            }
           }
           if (sseData.sources) {
-            const lastMsg = data.messages[data.messages.length - 1]
-            if (lastMsg?.role === 'assistant') {
-              lastMsg.sources = sseData.sources
-              lastMsg.activeSource = null
-            }
+            patchStreamMessage(data.messages, streamId, {
+              sources: sseData.sources,
+              activeSource: null
+            })
           }
           if (sseData.status === 'failed') {
             streamFailure = sseData.message || '模型生成失败，请稍后重试。'
@@ -359,14 +404,30 @@ const sendMessage = async () => {
     if (!terminalReceived) throw new Error('连接已断开，回答未完成。')
     await loadConversations()
   } catch (error) {
-    ElMessage.error(error?.message || '发送消息失败')
+    if (controller?.signal.aborted) return
+    const failureMessage = error?.message || '发送消息失败'
+    if (streamId) failStreamMessage(data.messages, streamId, failureMessage)
+    ElMessage.error(failureMessage)
   } finally {
+    streamSlot.clear(controller)
+    sendGate.release()
     data.loading = false
-    scrollToBottom()
+    if (data.currentConversation === conversationId) scrollToBottom()
   }
 }
 
+const handleMessageKeydown = (event) => {
+  if (!shouldSendMessageOnEnter(event)) return
+  event.preventDefault()
+  void sendMessage()
+}
+
 onMounted(() => loadConversations())
+onUnmounted(() => {
+  abortActiveStream()
+  conversationSwitchGate.invalidate()
+  olderMessagesGate.invalidate()
+})
 </script>
 
 <style lang="scss" scoped>

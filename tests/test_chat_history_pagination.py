@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -11,11 +12,22 @@ from httpx import ASGITransport, AsyncClient
 BACKEND_DIR = Path(__file__).parents[1] / "fastapi-app"
 sys.path.insert(0, str(BACKEND_DIR))
 
+from api import admin_chat as admin_chat_api  # noqa: E402
 from api import chat as chat_api  # noqa: E402
 from common.auth import get_current_admin  # noqa: E402
 from common.chat_history import conversation_page, message_page, recent_messages  # noqa: E402
+from common.chat_generation import (  # noqa: E402
+    GenerationLeaseHeartbeat,
+    GenerationLeaseLostError,
+    begin_generation,
+    delete_conversation as delete_conversation_with_lock,
+    finish_generation,
+)
+from common.resource_limits import llm_capacity_limiter  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
 from main import app  # noqa: E402
 from models import Admin, AdminConversation, Conversation, Message, User  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
 from tortoise import Tortoise, connections  # noqa: E402
 
 
@@ -61,17 +73,141 @@ class ChatHistoryPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(newest["hasMore"])
         self.assertTrue(older["hasMore"])
 
+    async def test_conversation_titles_are_trimmed_and_bounded(self):
+        self.assertEqual(chat_api.ConversationCreate(title="  标题  ").title, "标题")
+        self.assertEqual(
+            admin_chat_api.AdminConversationCreate(title="  管理标题  ").title,
+            "管理标题",
+        )
+        for model in (
+            chat_api.ConversationCreate,
+            admin_chat_api.AdminConversationCreate,
+        ):
+            for invalid in (None, "   ", "x" * 256):
+                with self.assertRaises(ValidationError):
+                    model(title=invalid)
+
     async def test_recent_context_is_bounded_and_chronological(self):
         rows = await recent_messages(
             Message,
             conversation_id=self.conversation.id,
             history_limit=4,
+            before_id=11,
         )
-        self.assertEqual(len(rows), 5)
+        self.assertEqual(len(rows), 4)
         self.assertEqual(
             [item.content for item in rows],
-            ["message-8", "message-9", "message-10", "message-11", "message-12"],
+            ["message-7", "message-8", "message-9", "message-10"],
         )
+
+    async def test_generation_lease_blocks_parallel_send_and_delete(self):
+        _, user_message = await begin_generation(
+            Conversation,
+            Message,
+            conversation_id=self.conversation.id,
+            owner_field="user",
+            owner_id=self.user.id,
+            token="lease-1",
+            content="first",
+        )
+        self.assertGreater(user_message.id, 0)
+
+        with self.assertRaises(HTTPException) as parallel:
+            await begin_generation(
+                Conversation,
+                Message,
+                conversation_id=self.conversation.id,
+                owner_field="user",
+                owner_id=self.user.id,
+                token="lease-2",
+                content="second",
+            )
+        self.assertEqual(parallel.exception.status_code, 409)
+
+        with self.assertRaises(HTTPException) as deleting:
+            await delete_conversation_with_lock(
+                Conversation,
+                Message,
+                conversation_id=self.conversation.id,
+                owner_field="user",
+                owner_id=self.user.id,
+            )
+        self.assertEqual(deleting.exception.status_code, 409)
+
+        await finish_generation(Conversation, self.conversation.id, "lease-1")
+        await delete_conversation_with_lock(
+            Conversation,
+            Message,
+            conversation_id=self.conversation.id,
+            owner_field="user",
+            owner_id=self.user.id,
+        )
+        self.assertFalse(await Conversation.filter(id=self.conversation.id).exists())
+
+    async def test_generation_heartbeat_renews_lease_while_operation_waits(self):
+        await begin_generation(
+            Conversation,
+            Message,
+            conversation_id=self.conversation.id,
+            owner_field="user",
+            owner_id=self.user.id,
+            token="heartbeat-lease",
+            content="first",
+        )
+        before = (await Conversation.get(id=self.conversation.id)).generation_started_at
+        heartbeat = GenerationLeaseHeartbeat(
+            Conversation,
+            self.conversation.id,
+            "heartbeat-lease",
+            interval_seconds=0.01,
+        )
+        try:
+            await heartbeat.wait(asyncio.sleep(0.04))
+        finally:
+            await heartbeat.close()
+
+        after = (await Conversation.get(id=self.conversation.id)).generation_started_at
+        self.assertGreater(after, before)
+
+    async def test_generation_heartbeat_stops_after_lease_is_replaced(self):
+        await begin_generation(
+            Conversation,
+            Message,
+            conversation_id=self.conversation.id,
+            owner_field="user",
+            owner_id=self.user.id,
+            token="old-lease",
+            content="first",
+        )
+        heartbeat = GenerationLeaseHeartbeat(
+            Conversation,
+            self.conversation.id,
+            "old-lease",
+            interval_seconds=0.01,
+        )
+        await Conversation.filter(id=self.conversation.id).update(
+            generation_token="new-lease",
+            generation_started_at=datetime.now(UTC),
+        )
+        try:
+            with self.assertRaises(GenerationLeaseLostError):
+                await heartbeat.wait(asyncio.sleep(1))
+        finally:
+            await heartbeat.close()
+
+    async def test_unstarted_stream_does_not_consume_llm_capacity(self):
+        before = llm_capacity_limiter._semaphore._value
+        request = SimpleNamespace(is_disconnected=mock.AsyncMock(return_value=False))
+        response = await chat_api.send_message(
+            chat_api.MessageRequest(
+                conversation_id=self.conversation.id,
+                message="not iterated",
+            ),
+            request,
+            current_user={"user_id": self.user.id, "role": "用户"},
+        )
+        self.assertEqual(llm_capacity_limiter._semaphore._value, before)
+        await response.body_iterator.aclose()
 
     async def test_conversation_cursor_pages_tied_timestamps_without_overlap(self):
         fixed = datetime(2025, 1, 1, tzinfo=UTC)

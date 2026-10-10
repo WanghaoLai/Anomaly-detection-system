@@ -1,10 +1,11 @@
 # 文件上传和下载
+import asyncio
 import io
 import logging
 import mimetypes
 import os
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, UploadFile, File, Depends, HTTPException, Query
@@ -14,8 +15,17 @@ from starlette.responses import FileResponse
 from common.auth import get_current_user
 from common.exception_handler import CustomException
 from common.result import Result
-from models import Admin, StoredFile, User
-from settings import API_PREFIX, FILE_UPLOAD_DIR
+from models import Admin, FileUploadThrottle, StoredFile, User
+from settings import (
+    API_PREFIX,
+    FILE_UPLOAD_DIR,
+    FILE_UPLOAD_MAX_BYTES,
+    FILE_UPLOAD_MAX_FILES_PER_OWNER,
+    FILE_UPLOAD_MAX_TOTAL_BYTES_PER_OWNER,
+    FILE_UPLOAD_RATE_LIMIT_ATTEMPTS,
+    FILE_UPLOAD_RATE_LIMIT_WINDOW_SECONDS,
+)
+from tortoise.transactions import in_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +39,7 @@ CATEGORY_DIRS = {
 }
 ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_BYTES = FILE_UPLOAD_MAX_BYTES
 
 # 各扩展名允许的 Magic Bytes 签名变体：外层为可任选其一的版本（如 GIF87a/
 # GIF89a），每个变体内为必须全部匹配的（偏移量, 字节序列）列表。用于校验文件
@@ -51,6 +61,100 @@ def _matches_signatures(ext: str, content: bytes) -> bool:
         all(content[offset:offset + len(expected)] == expected for offset, expected in variant)
         for variant in MAGIC_SIGNATURES[ext]
     )
+
+
+def _verify_image(content: bytes) -> None:
+    with Image.open(io.BytesIO(content)) as image:
+        image.verify()
+
+
+async def _persist_file_record(
+    *,
+    file_id: str,
+    category: str,
+    relative_path: str,
+    original_name: str,
+    owner_id: int,
+    owner_role: str,
+    access_scope: str,
+    size_bytes: int,
+    media_type: str | None,
+    temp_path: Path,
+    file_path: Path,
+) -> None:
+    """账号锁、配额、限频和元数据在同一事务内裁决。
+
+    删除账号也锁同一行：上传先获锁时，删除会在其提交后
+    撤销该文件；删除先获锁时，上传重读不到账号并拒绝。
+    """
+    owner_model = Admin if owner_role == "管理员" else User
+    now = datetime.now(UTC)
+    throttle_key = f"{owner_role}:{owner_id}"
+    async with in_transaction() as connection:
+        owner = await owner_model.filter(id=owner_id).using_db(
+            connection
+        ).select_for_update().first()
+        if owner is None:
+            raise HTTPException(status_code=409, detail="账号已不存在，文件未保存")
+
+        throttle = await FileUploadThrottle.filter(key=throttle_key).using_db(
+            connection
+        ).select_for_update().first()
+        if throttle is None:
+            await FileUploadThrottle.create(
+                key=throttle_key,
+                attempts=1,
+                window_started=now,
+                using_db=connection,
+            )
+        else:
+            started = throttle.window_started
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=UTC)
+            elapsed = (now - started).total_seconds()
+            if elapsed >= FILE_UPLOAD_RATE_LIMIT_WINDOW_SECONDS:
+                await FileUploadThrottle.filter(key=throttle_key).using_db(
+                    connection
+                ).update(attempts=1, window_started=now)
+            elif throttle.attempts >= FILE_UPLOAD_RATE_LIMIT_ATTEMPTS:
+                retry_after = max(
+                    1,
+                    int(FILE_UPLOAD_RATE_LIMIT_WINDOW_SECONDS - elapsed),
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail="上传过于频繁，请稍后重试",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            else:
+                await FileUploadThrottle.filter(key=throttle_key).using_db(
+                    connection
+                ).update(attempts=throttle.attempts + 1)
+
+        owned_query = StoredFile.filter(
+            owner_id=owner_id,
+            owner_role=owner_role,
+        ).using_db(connection)
+        current_count = await owned_query.count()
+        if current_count >= FILE_UPLOAD_MAX_FILES_PER_OWNER:
+            raise HTTPException(status_code=409, detail="文件数量已达账号配额上限")
+        current_bytes = sum(await owned_query.values_list("size_bytes", flat=True))
+        if current_bytes + size_bytes > FILE_UPLOAD_MAX_TOTAL_BYTES_PER_OWNER:
+            raise HTTPException(status_code=413, detail="文件总量已达账号存储配额上限")
+
+        await asyncio.to_thread(os.replace, temp_path, file_path)
+        await StoredFile.create(
+            id=file_id,
+            category=category,
+            relative_path=relative_path,
+            original_name=original_name,
+            owner_id=owner_id,
+            owner_role=owner_role,
+            access_scope=access_scope,
+            size_bytes=size_bytes,
+            media_type=media_type,
+            using_db=connection,
+        )
 
 
 @router.post("/upload")
@@ -82,8 +186,7 @@ async def upload_file(
         raise HTTPException(status_code=415, detail="文件内容与声明的图片格式不一致")
 
     try:
-        with Image.open(io.BytesIO(content)) as image:
-            image.verify()
+        await asyncio.to_thread(_verify_image, content)
     except UnidentifiedImageError:
         logger.warning("Pillow 无法识别上传内容: filename=%s ext=%s", file.filename, ext)
         raise HTTPException(status_code=415, detail="无法识别的图片文件")
@@ -105,10 +208,9 @@ async def upload_file(
     original_name = Path(file.filename or unique_name).name[:255]
 
     try:
-        temp_path.write_bytes(content)
-        os.replace(temp_path, file_path)
-        await StoredFile.create(
-            id=file_id,
+        await asyncio.to_thread(temp_path.write_bytes, content)
+        await _persist_file_record(
+            file_id=file_id,
             category=category,
             relative_path=relative_path,
             original_name=original_name,
@@ -117,7 +219,13 @@ async def upload_file(
             access_scope=access_scope,
             size_bytes=len(content),
             media_type=file.content_type or mimetypes.guess_type(original_name)[0],
+            temp_path=temp_path,
+            file_path=file_path,
         )
+    except HTTPException:
+        temp_path.unlink(missing_ok=True)
+        file_path.unlink(missing_ok=True)
+        raise
     except Exception:
         temp_path.unlink(missing_ok=True)
         file_path.unlink(missing_ok=True)

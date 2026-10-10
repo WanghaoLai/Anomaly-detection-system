@@ -99,7 +99,12 @@ class AuthorizedRetrievalPipeline:
                             if config.acl_pushdown_enabled else None
                         ),
                     )
-                    # 向量库过滤仅是性能优化，服务端二次过滤才是权限边界。
+                    # Manifest 是发布态 ACL 的唯一授权来源；向量库过滤仅是性能优化。
+                    dense = [
+                        item
+                        for item in dense
+                        if str(item.get("doc_id") or "") in allowed_doc_ids
+                    ]
                     dense = self.access_policy.filter(dense, principal)
                 except asyncio.CancelledError:
                     raise
@@ -126,6 +131,11 @@ class AuthorizedRetrievalPipeline:
                         top_k=config.lexical_k,
                         allowed_doc_ids=allowed_doc_ids,
                     )
+                    lexical = [
+                        item
+                        for item in lexical
+                        if str(item.get("doc_id") or "") in allowed_doc_ids
+                    ]
                     lexical = self.access_policy.filter(lexical, principal)
                 except asyncio.CancelledError:
                     raise
