@@ -43,10 +43,13 @@ CREATE TABLE `admin_conversation` (
   `title` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT '新对话',
   `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   `updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  `generation_token` varchar(36) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `generation_started_at` datetime(6) DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_admin_conversation_admin_updated` (`admin_id`,`updated_at`),
+  KEY `idx_admin_conversation_generation_token` (`generation_token`),
   CONSTRAINT `fk_admin_conversation_admin` FOREIGN KEY (`admin_id`) REFERENCES `admin` (`id`) ON DELETE CASCADE
-) ENGINE=InnoDB AUTO_INCREMENT=5 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------
 -- Table structure for admin_message
@@ -70,6 +73,7 @@ DROP TABLE IF EXISTS `algorithm`;
 CREATE TABLE `algorithm` (
   `id` int NOT NULL AUTO_INCREMENT COMMENT 'ID',
   `algorithm_id` int NOT NULL COMMENT '关联所属算法',
+  `server_id` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'primary' COMMENT '算法所在 GPU 服务器稳定 ID',
   `framework` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL COMMENT '所使用的框架',
   `framework_version` varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '框架版本号',
   `python_version` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'Python 版本要求',
@@ -89,8 +93,9 @@ CREATE TABLE `algorithm` (
   `dataset_requirement_json` json DEFAULT NULL COMMENT '数据集要求定义',
   PRIMARY KEY (`id`) USING BTREE,
   UNIQUE KEY `uq_algorithm_algorithm_id` (`algorithm_id`),
+  KEY `idx_algorithm_server_id` (`server_id`),
   CONSTRAINT `fk_algorithm_versions_algorithm` FOREIGN KEY (`algorithm_id`) REFERENCES `algorithms` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT
-) ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC COMMENT='算法信息';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC COMMENT='算法信息';
 
 -- ----------------------------
 -- Table structure for algorithms
@@ -143,10 +148,13 @@ CREATE TABLE `conversation` (
   `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   `updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
   `user_id` int NOT NULL,
+  `generation_token` varchar(36) DEFAULT NULL,
+  `generation_started_at` datetime(6) DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `fk_conversa_user_84883661` (`user_id`),
+  KEY `idx_conversation_generation_token` (`generation_token`),
   CONSTRAINT `fk_conversa_user_84883661` FOREIGN KEY (`user_id`) REFERENCES `user` (`id`) ON DELETE CASCADE
-) ENGINE=InnoDB AUTO_INCREMENT=11 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='对话信息';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='对话信息';
 
 -- ----------------------------
 -- Table structure for dataset
@@ -155,15 +163,18 @@ DROP TABLE IF EXISTS `dataset`;
 CREATE TABLE `dataset` (
   `id` int NOT NULL AUTO_INCREMENT COMMENT 'ID',
   `dataset_id` int NOT NULL COMMENT '关联所属数据集',
+  `server_id` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'primary' COMMENT '数据集所在 GPU 服务器稳定 ID',
   `root_directory` varchar(500) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT '数据根目录路径',
   `class_count` int NOT NULL DEFAULT '0' COMMENT '类别数量',
   `train_sample_count` int NOT NULL DEFAULT '0' COMMENT '训练集样本数',
   `test_sample_count` int NOT NULL DEFAULT '0' COMMENT '测试集样本数',
   `anomaly_sample_count` int NOT NULL DEFAULT '0' COMMENT '异常样本数',
   PRIMARY KEY (`id`) USING BTREE,
-  UNIQUE KEY `uq_dataset_dataset_id` (`dataset_id`) USING BTREE,
+  UNIQUE KEY `uq_dataset_dataset_id` (`dataset_id`),
+  KEY `idx_dataset_creator` (`dataset_id`) USING BTREE,
+  KEY `idx_dataset_server_id` (`server_id`),
   CONSTRAINT `fk_dataset_versions_dataset` FOREIGN KEY (`dataset_id`) REFERENCES `datasets` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT
-) ENGINE=InnoDB AUTO_INCREMENT=10 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC COMMENT='数据集信息';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci ROW_FORMAT=DYNAMIC COMMENT='数据集信息';
 
 -- ----------------------------
 -- Table structure for datasets
@@ -195,6 +206,7 @@ CREATE TABLE `inference_jobs` (
   `job_no` varchar(36) COLLATE utf8mb4_unicode_ci NOT NULL,
   `owner_id` int NOT NULL,
   `owner_role` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `server_id` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'primary',
   `training_job_id` bigint NOT NULL,
   `status` varchar(24) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'QUEUED',
   `config_json` json NOT NULL,
@@ -205,6 +217,8 @@ CREATE TABLE `inference_jobs` (
   `launcher_pid` int DEFAULT NULL,
   `exit_code` int DEFAULT NULL,
   `failure_reason` varchar(1000) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `stop_requested_at` datetime(6) DEFAULT NULL,
+  `force_kill_sent_at` datetime(6) DEFAULT NULL,
   `submitted_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   `started_at` datetime(6) DEFAULT NULL,
   `finished_at` datetime(6) DEFAULT NULL,
@@ -214,8 +228,10 @@ CREATE TABLE `inference_jobs` (
   KEY `idx_inference_jobs_status_gpu` (`status`,`assigned_gpu`),
   KEY `idx_inference_jobs_owner` (`owner_role`,`owner_id`),
   KEY `idx_inference_jobs_training_job` (`training_job_id`),
+  KEY `idx_inference_jobs_server_id` (`server_id`),
+  KEY `idx_inference_jobs_stop_requested` (`status`,`stop_requested_at`),
   CONSTRAINT `fk_inference_jobs_training_job` FOREIGN KEY (`training_job_id`) REFERENCES `training_jobs` (`id`) ON DELETE RESTRICT
-) ENGINE=InnoDB AUTO_INCREMENT=4 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------
 -- Table structure for inference_audits
@@ -242,14 +258,20 @@ CREATE TABLE `inference_audits` (
 -- Table structure for gpu_leases
 -- ----------------------------
 DROP TABLE IF EXISTS `gpu_leases`;
+-- 与 migrations/018_job_server_scope.sql 的产物一致：id 自增主键 +
+-- (server_id, gpu_index) 唯一键，避免不同服务器的 GPU 0 互相冲突。
 CREATE TABLE `gpu_leases` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `server_id` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'primary',
   `gpu_index` int NOT NULL,
   `workload_type` varchar(16) COLLATE utf8mb4_unicode_ci NOT NULL,
   `workload_id` bigint NOT NULL,
   `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   `updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
-  PRIMARY KEY (`gpu_index`),
-  UNIQUE KEY `uq_gpu_leases_workload` (`workload_type`,`workload_id`)
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_gpu_leases_workload` (`workload_type`,`workload_id`),
+  UNIQUE KEY `uq_gpu_leases_server_gpu` (`server_id`,`gpu_index`),
+  KEY `idx_gpu_leases_server_id` (`server_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------
@@ -438,6 +460,7 @@ CREATE TABLE `training_job_deletions` (
   `job_no` varchar(36) COLLATE utf8mb4_unicode_ci NOT NULL,
   `owner_id` int NOT NULL,
   `owner_role` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `server_id` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'primary',
   `algorithm_id` bigint NOT NULL,
   `dataset_id` bigint NOT NULL,
   `terminal_status` varchar(24) COLLATE utf8mb4_unicode_ci NOT NULL,
@@ -450,7 +473,8 @@ CREATE TABLE `training_job_deletions` (
   UNIQUE KEY `uq_training_job_deletions_job_no` (`job_no`),
   KEY `idx_training_job_deletions_original_job_id` (`original_job_id`),
   KEY `idx_training_job_deletions_actor_id` (`actor_id`),
-  KEY `idx_training_job_deletions_deleted_at` (`deleted_at`)
+  KEY `idx_training_job_deletions_deleted_at` (`deleted_at`),
+  KEY `idx_training_job_deletions_server_id` (`server_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------
@@ -462,6 +486,7 @@ CREATE TABLE `training_jobs` (
   `job_no` varchar(36) COLLATE utf8mb4_unicode_ci NOT NULL,
   `owner_id` int NOT NULL,
   `owner_role` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `server_id` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'primary',
   `algorithm_id` int NOT NULL,
   `dataset_id` int NOT NULL,
   `status` varchar(24) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'QUEUED',
@@ -484,6 +509,8 @@ CREATE TABLE `training_jobs` (
   `total_epochs` int DEFAULT NULL,
   `log_offset` bigint NOT NULL DEFAULT '0',
   `timeout_seconds` int DEFAULT NULL,
+  `stop_requested_at` datetime(6) DEFAULT NULL,
+  `force_kill_sent_at` datetime(6) DEFAULT NULL,
   `cleanup_status` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'RETAINED',
   `cleaned_at` datetime(6) DEFAULT NULL,
   `reconcile_failures` int NOT NULL DEFAULT '0',
@@ -506,9 +533,11 @@ CREATE TABLE `training_jobs` (
   KEY `idx_training_jobs_cleanup_status` (`cleanup_status`),
   KEY `idx_training_jobs_archived_at` (`archived_at`),
   KEY `idx_training_jobs_archived_by` (`archived_by`),
+  KEY `idx_training_jobs_server_id` (`server_id`),
+  KEY `idx_training_jobs_stop_requested` (`status`,`stop_requested_at`),
   CONSTRAINT `fk_training_jobs_algorithm` FOREIGN KEY (`algorithm_id`) REFERENCES `algorithms` (`id`) ON DELETE RESTRICT,
   CONSTRAINT `fk_training_jobs_dataset` FOREIGN KEY (`dataset_id`) REFERENCES `datasets` (`id`) ON DELETE RESTRICT
-) ENGINE=InnoDB AUTO_INCREMENT=26 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------
 -- Table structure for training_logs
@@ -540,11 +569,37 @@ CREATE TABLE `training_metrics` (
   `metric_value` double NOT NULL,
   `epoch` int DEFAULT NULL,
   `step` int DEFAULT NULL,
+  `metric_key` char(64) COLLATE utf8mb4_unicode_ci NOT NULL,
   `recorded_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_training_metrics_identity` (`job_id`,`metric_key`),
   KEY `idx_training_metrics_job_name` (`job_id`,`metric_name`),
   CONSTRAINT `fk_training_metrics_job` FOREIGN KEY (`job_id`) REFERENCES `training_jobs` (`id`) ON DELETE CASCADE
-) ENGINE=InnoDB AUTO_INCREMENT=108 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------
+-- Table structure for registration_policy
+-- ----------------------------
+DROP TABLE IF EXISTS `registration_policy`;
+CREATE TABLE `registration_policy` (
+  `id` int NOT NULL,
+  `enabled` tinyint(1) NOT NULL,
+  `updated_by` int DEFAULT NULL,
+  `updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------
+-- Table structure for file_upload_throttle
+-- ----------------------------
+DROP TABLE IF EXISTS `file_upload_throttle`;
+CREATE TABLE `file_upload_throttle` (
+  `key` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `attempts` int NOT NULL DEFAULT '0',
+  `window_started` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (`key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ----------------------------
 -- 注意：完整导入本基线后，需执行

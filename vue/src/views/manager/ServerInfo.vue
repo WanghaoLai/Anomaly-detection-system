@@ -40,7 +40,7 @@
         </el-tag>
         <el-tooltip content="立即刷新" placement="top">
           <el-button
-            v-if="data.user.role === '管理员'"
+            v-if="canForceRefresh"
             class="refresh-button"
             :icon="Refresh"
             circle
@@ -417,9 +417,9 @@ let refreshTimer = null
 
 const displayedGpus = computed(() => {
   if (data.summary.gpus.length) return data.summary.gpus
-  return Array.from({ length: data.summary.expectedGpuCount || 4 }, (_, index) => ({
+  return Array.from({ length: data.summary.expectedGpuCount }, (_, index) => ({
     index,
-    name: 'NVIDIA GeForce RTX 4090',
+    name: '型号待获取',
     placeholder: true,
     utilization: 0,
     memoryUtilization: 0,
@@ -429,6 +429,7 @@ const displayedGpus = computed(() => {
 const selectedServer = computed(() => (
   data.serverOptions.find((server) => server.id === data.selectedServerId) || null
 ))
+const canForceRefresh = computed(() => data.user.role === '管理员')
 
 const pathParts = computed(() => data.files.path ? data.files.path.split('/').filter(Boolean) : [])
 const selectedRootName = computed(() => {
@@ -456,22 +457,28 @@ const loadServerOptions = async () => {
 }
 
 const loadSummary = async (force = false) => {
-  if (data.refreshing) return
+  if (!data.selectedServerId || data.refreshing) return
   data.refreshing = true
   const requestedServerId = data.selectedServerId
   try {
     const res = await request.get('/server/summary', {
-      params: { refresh: force, serverId: requestedServerId },
+      params: { refresh: force && canForceRefresh.value, serverId: requestedServerId },
     })
     if (requestedServerId !== data.selectedServerId) return
     if (res.code === '200') {
       data.summary = { ...emptySummary(), ...res.data }
     } else {
+      data.summary.online = false
       data.summary.error = res.msg || '服务器状态获取失败'
     }
   } catch (error) {
+    if (requestedServerId !== data.selectedServerId) return
     data.summary.online = false
-    data.summary.error = '无法获取服务器状态'
+    const response = error.response?.data
+    const message = response?.msg || response?.detail
+    data.summary.error = typeof message === 'string' && message
+      ? message
+      : '无法获取服务器状态'
   } finally {
     data.initialLoading = false
     data.refreshing = false
@@ -539,19 +546,24 @@ const loadFileRoots = async () => {
 }
 
 const refreshAll = async () => {
+  if (!data.selectedServerId || data.refreshing) return
   await loadSummary(true)
-  if (data.activeTab === 'files' && data.summary.online) {
+  if (!data.summary.online) return
+  if (data.activeTab === 'files') {
     if (data.fileRoots.length) await loadFiles()
     else await loadFileRoots()
   }
-  if (data.activeTab === 'conda' && data.summary.online) {
+  if (data.activeTab === 'conda') {
     await loadCondaEnvironments()
   }
   ElMessage.success('服务器信息已刷新')
 }
 
 const resetSelectedServerData = () => {
-  data.summary = emptySummary()
+  data.summary = {
+    ...emptySummary(),
+    expectedGpuCount: selectedServer.value?.expectedGpuCount ?? 0,
+  }
   data.files = emptyFiles()
   data.fileRoots = []
   data.selectedRootId = ''

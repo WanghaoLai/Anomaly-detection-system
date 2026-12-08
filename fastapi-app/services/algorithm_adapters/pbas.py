@@ -40,18 +40,60 @@ DATASET_PROFILES = {
         "loader": "btad",
         "classes": ("01", "02", "03"),
     },
+    "Milk_box_phone": {
+        "loader": "milk",
+        "classes": ("milk_box",),
+    },
 }
 ALL_SUPPORTED_CLASSES = {
     class_name
     for profile in DATASET_PROFILES.values()
     for class_name in profile["classes"]
 }
+INTEGER_PARAMETERS = {
+    "epochs": ("训练轮数", 5, 1, 1000),
+    "batch_size": ("批大小", 8, 1, 64),
+    "num_workers": ("数据线程", 4, 0, 32),
+    "resize": ("缩放尺寸", 288, 64, 1024),
+    "image_size": ("输入尺寸", 288, 64, 1024),
+    "seed": ("随机种子", 0, 0, 2**31 - 1),
+    "eval_every": ("评估间隔", 1, 1, 100),
+}
+DEFAULT_LEARNING_RATE = 0.0001
 
 
 class PbasAlgorithmAdapter(AlgorithmAdapter):
     key = "PBAS"
     protocol_version = "phase0-v1"
     supports_inference = True
+
+    def registration_defaults(self) -> dict[str, Any]:
+        properties = {
+            "classes": {
+                "type": "array", "title": "类别", "default": [],
+                "items": {"type": "string", "enum": sorted(ALL_SUPPORTED_CLASSES)},
+            },
+            **{
+                name: {
+                    "type": "integer", "title": title, "default": default,
+                    "minimum": minimum, "maximum": maximum,
+                }
+                for name, (title, default, minimum, maximum) in INTEGER_PARAMETERS.items()
+            },
+            "learning_rate": {
+                "type": "number", "title": "学习率", "default": DEFAULT_LEARNING_RATE,
+                "exclusiveMinimum": 0, "maximum": 1,
+            },
+        }
+        return {
+            "name": "PBAS",
+            "framework": "PyTorch",
+            "train_entrypoint": "main.py",
+            "inference_entrypoint": "main.py",
+            "parameter_schema_json": {"type": "object", "properties": properties},
+            "resource_spec_json": {"gpu_count": 1, "min_free_gpu_memory_mb": 8000},
+            "dataset_requirement_json": {"dataset_names": list(DATASET_PROFILES), "read_only": True},
+        }
 
     def parse_log_line(self, raw: str) -> ParsedTrainingLine | None:
         return parse_training_line(raw)
@@ -100,10 +142,7 @@ class PbasAlgorithmAdapter(AlgorithmAdapter):
         allowed_classes: set[str],
         dataset_name: str,
     ) -> dict[str, Any]:
-        allowed = {
-            "classes", "epochs", "batch_size", "num_workers", "resize",
-            "image_size", "seed", "eval_every", "learning_rate",
-        }
+        allowed = {"classes", "learning_rate", *INTEGER_PARAMETERS}
         unknown = set(parameters) - allowed
         if unknown:
             raise AlgorithmAdapterError(
@@ -120,16 +159,18 @@ class PbasAlgorithmAdapter(AlgorithmAdapter):
         ):
             raise AlgorithmAdapterError(f"{dataset_name} 类别参数无效")
 
-        def integer(name: str, default: int, minimum: int, maximum: int) -> int:
+        integers = {}
+        for name, (_, default, minimum, maximum) in INTEGER_PARAMETERS.items():
             value = parameters.get(name, default)
             if isinstance(value, bool) or not isinstance(value, int):
                 raise AlgorithmAdapterError(f"{name} 必须是整数")
             if not minimum <= value <= maximum:
                 raise AlgorithmAdapterError(f"{name} 超出允许范围")
-            return value
+            integers[name] = value
+        if integers["eval_every"] > integers["epochs"]:
+            raise AlgorithmAdapterError("评估间隔不能超过训练轮数")
 
-        epochs = integer("epochs", 5, 1, 10)
-        learning_rate = parameters.get("learning_rate", 0.0001)
+        learning_rate = parameters.get("learning_rate", DEFAULT_LEARNING_RATE)
         if (
             isinstance(learning_rate, bool)
             or not isinstance(learning_rate, (int, float))
@@ -138,13 +179,7 @@ class PbasAlgorithmAdapter(AlgorithmAdapter):
             raise AlgorithmAdapterError("learning_rate 超出允许范围")
         return {
             "classes": list(classes),
-            "epochs": epochs,
-            "batch_size": integer("batch_size", 8, 1, 64),
-            "num_workers": integer("num_workers", 4, 0, 32),
-            "resize": integer("resize", 288, 64, 1024),
-            "image_size": integer("image_size", 288, 64, 1024),
-            "seed": integer("seed", 0, 0, 2**31 - 1),
-            "eval_every": integer("eval_every", 1, 1, epochs),
+            **integers,
             "learning_rate": float(learning_rate),
         }
 
@@ -158,6 +193,13 @@ class PbasAlgorithmAdapter(AlgorithmAdapter):
         if profile is None:
             return schema
         properties = schema.setdefault("properties", {})
+        # 已登记的算法可能仍保存旧上限，实际表单以适配器校验范围为准。
+        for name in ("epochs", "eval_every"):
+            title, default, minimum, maximum = INTEGER_PARAMETERS[name]
+            field = properties.setdefault(name, {})
+            field.setdefault("title", title)
+            field.setdefault("default", default)
+            field.update(type="integer", minimum=minimum, maximum=maximum)
         # 直接赋值而非 setdefault：管理员在 parameter_schema_json 里写死的
         # title/default 必须让位于"按数据集动态化"的语义，否则前端切数据集时
         # 字段标题永远是历史值（例如 "MVTec 类别"），且会预选首个类别。

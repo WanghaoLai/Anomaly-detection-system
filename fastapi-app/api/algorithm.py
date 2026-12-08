@@ -8,9 +8,12 @@ from common.result import PageInfo, Result
 from common.response_visibility import admin_only_fields
 from common.sequential_number import next_sequential_number
 from fastapi import APIRouter, Depends, Query
-from models import Algorithm, AlgorithmInfo, TrainingJob
+from models import Algorithm, AlgorithmInfo, Dataset, TrainingJob
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from services.algorithm_adapters import AlgorithmAdapterError, algorithm_adapter_registry
 from services.gpu_server_service import GpuServerError, gpu_server_registry
+from services.training_executor_service import training_executor_service
+from settings import INFERENCE_EXECUTOR_CONFIG
 from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 
@@ -25,7 +28,7 @@ class _StrictModel(BaseModel):
     )
 
 
-class AlgorithmInfoFields(_StrictModel):
+class AlgorithmRuntimeFields(_StrictModel):
     server_id: str = Field(
         default="primary",
         alias="serverId",
@@ -33,14 +36,25 @@ class AlgorithmInfoFields(_StrictModel):
         max_length=32,
         pattern=r"^[a-z][a-z0-9_-]{0,31}$",
     )
+    conda_env_path: str = Field(min_length=1, max_length=500)
+    working_directory: str = Field(min_length=1, max_length=500)
+    train_entrypoint: str = Field(min_length=1, max_length=500)
+
+    @field_validator("conda_env_path", "working_directory")
+    @classmethod
+    def validate_remote_directory(cls, value: str) -> str:
+        path = PurePosixPath(value)
+        if not path.is_absolute() or ".." in path.parts:
+            raise ValueError("运行目录必须是安全的绝对路径")
+        return value
+
+
+class AlgorithmInfoFields(AlgorithmRuntimeFields):
     framework: str = Field(min_length=1, max_length=64)
     framework_version: str | None = Field(default=None, max_length=64)
     python_version: str | None = Field(default=None, max_length=32)
     cuda_requirement: str | None = Field(default=None, max_length=64)
     conda_env_name: str = Field(min_length=1, max_length=128)
-    conda_env_path: str = Field(min_length=1, max_length=500)
-    working_directory: str = Field(min_length=1, max_length=500)
-    train_entrypoint: str = Field(min_length=1, max_length=500)
     inference_entrypoint: str | None = Field(default=None, max_length=500)
     executor_type: Literal["GPU"] = "GPU"
     process_manager: Literal["PROCESS_GROUP"] = "PROCESS_GROUP"
@@ -50,14 +64,6 @@ class AlgorithmInfoFields(_StrictModel):
     output_schema_json: dict[str, Any] | None = None
     resource_spec_json: dict[str, Any] | None = None
     dataset_requirement_json: dict[str, Any] | None = None
-
-    @field_validator("conda_env_path", "working_directory")
-    @classmethod
-    def validate_remote_directory(cls, value: str) -> str:
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts:
-            raise ValueError("运行目录必须是安全的绝对路径")
-        return value
 
 
 class AlgorithmCreatePydantic(AlgorithmInfoFields):
@@ -71,6 +77,11 @@ class AlgorithmCreatePydantic(AlgorithmInfoFields):
 
 class AlgorithmUpdatePydantic(AlgorithmCreatePydantic):
     id: int = Field(gt=0)
+
+
+class AlgorithmRuntimeCheck(AlgorithmRuntimeFields):
+    abbreviation: str = Field(min_length=1, max_length=64)
+    dataset_id: int = Field(gt=0)
 
 
 ALGORITHM_INFO_FIELDS = {
@@ -109,6 +120,48 @@ def _serialize_json_field(value):
     if value is None:
         return None
     return json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+
+
+@router.get("/adapter-templates", dependencies=[Depends(get_current_admin)])
+async def adapter_templates():
+    return Result.success([
+        {
+            **adapter.registration_defaults(),
+            "abbreviation": adapter.key,
+            "protocol_version": adapter.protocol_version,
+        }
+        for adapter in algorithm_adapter_registry.values()
+    ])
+
+
+@router.post("/check-runtime", dependencies=[Depends(get_current_admin)])
+async def check_runtime(payload: AlgorithmRuntimeCheck):
+    _validate_server(payload.server_id)
+    if payload.server_id != training_executor_service.server_id or not training_executor_service.enabled:
+        raise CustomException("所选服务器未启用训练执行器", status_code=400)
+    adapter = algorithm_adapter_registry.get(payload.abbreviation)
+    if adapter is None:
+        raise CustomException("该算法尚未注册适配器", status_code=400)
+    dataset = await Dataset.filter(
+        id=payload.dataset_id, deleted_at__isnull=True,
+        dataset_info__server_id=payload.server_id,
+    ).prefetch_related("dataset_info").first()
+    if dataset is None or not dataset.dataset_info:
+        raise CustomException("请选择所选服务器上有效的数据集", status_code=400)
+    try:
+        adapter.validate_dataset(dataset.name, {"root_directory": dataset.dataset_info.root_directory})
+    except AlgorithmAdapterError as exc:
+        raise CustomException(str(exc), status_code=400) from exc
+
+    checks = await training_executor_service.check_runtime(
+        adapter=adapter,
+        conda_env_path=payload.conda_env_path,
+        source_directory=payload.working_directory,
+        entrypoint=payload.train_entrypoint,
+        dataset_root=dataset.dataset_info.root_directory,
+        inference_config=INFERENCE_EXECUTOR_CONFIG,
+    )
+    return Result.success({"passed": all(item["passed"] for item in checks), "checks": checks})
 
 
 @router.get("/selectPage")

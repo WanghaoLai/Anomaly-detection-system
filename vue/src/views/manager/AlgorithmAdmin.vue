@@ -28,7 +28,8 @@
         <div class="toolbar-actions">
           <el-button type="primary" @click="load">查询</el-button>
           <el-button @click="reset">重置</el-button>
-          <el-button type="primary" @click="handleAdd"><el-icon><Plus /></el-icon>新增</el-button>
+          <el-button @click="handleAdd(true)">从适配器创建</el-button>
+          <el-button type="primary" @click="handleAdd()"><el-icon><Plus /></el-icon>新增</el-button>
         </div>
       </div>
 
@@ -94,6 +95,12 @@
 
     <el-dialog title="算法信息" width="55%" v-model="data.formVisible" :close-on-click-modal="false" destroy-on-close>
       <el-form ref="formRef" :model="data.form" :rules="data.rules" label-width="110px" scroll-to-error style="padding-right: 50px">
+        <el-form-item v-if="data.fromAdapter" label="算法适配器" required>
+          <el-select v-model="data.adapterKey" :loading="data.templatesLoading" style="width: 100%"
+            placeholder="选择适配器以填入默认配置" @change="applyTemplate">
+            <el-option v-for="item in data.templates" :key="item.abbreviation" :label="item.abbreviation" :value="item.abbreviation" />
+          </el-select>
+        </el-form-item>
         <div class="form-section-title">基本信息</div>
         <el-row :gutter="16">
           <el-col :span="12">
@@ -113,7 +120,7 @@
         <el-row :gutter="16">
           <el-col :span="12">
             <el-form-item label="简称">
-              <el-input v-model="data.form.abbreviation" placeholder="请输入算法简称" />
+              <el-input v-model="data.form.abbreviation" :disabled="data.fromAdapter" placeholder="请输入算法简称" />
             </el-form-item>
           </el-col>
           <el-col :span="12">
@@ -226,25 +233,44 @@
           </el-col>
         </el-row>
 
+        <el-collapse>
+          <el-collapse-item title="高级配置" name="schema">
+            <el-form-item label="参数结构">
+              <el-input type="textarea" :rows="3" v-model="data.form.parameter_schema_json" placeholder='JSON 格式的参数结构定义' />
+            </el-form-item>
+            <el-form-item label="输出结构">
+              <el-input type="textarea" :rows="3" v-model="data.form.output_schema_json" placeholder='JSON 格式的输出结构定义' />
+            </el-form-item>
+            <el-form-item label="资源需求">
+              <el-input type="textarea" :rows="3" v-model="data.form.resource_spec_json" placeholder='JSON 格式的资源需求规格' />
+            </el-form-item>
+            <el-form-item label="数据集要求">
+              <el-input type="textarea" :rows="3" v-model="data.form.dataset_requirement_json" placeholder='JSON 格式的数据集要求定义' />
+            </el-form-item>
+          </el-collapse-item>
+        </el-collapse>
         <el-divider />
-        <div class="form-section-title">结构定义</div>
-        <el-form-item label="参数结构">
-          <el-input type="textarea" :rows="3" v-model="data.form.parameter_schema_json" placeholder='JSON 格式的参数结构定义' />
+        <div class="form-section-title">运行配置检查</div>
+        <el-form-item label="检查用数据集">
+          <el-select v-model="data.checkDatasetId" :loading="data.datasetsLoading" style="width: 100%"
+            placeholder="选择已有数据集" @visible-change="loadCheckDatasets">
+            <el-option v-for="item in checkDatasets" :key="item.id" :label="item.name" :value="item.id" />
+          </el-select>
         </el-form-item>
-        <el-form-item label="输出结构">
-          <el-input type="textarea" :rows="3" v-model="data.form.output_schema_json" placeholder='JSON 格式的输出结构定义' />
-        </el-form-item>
-        <el-form-item label="资源需求">
-          <el-input type="textarea" :rows="3" v-model="data.form.resource_spec_json" placeholder='JSON 格式的资源需求规格' />
-        </el-form-item>
-        <el-form-item label="数据集要求">
-          <el-input type="textarea" :rows="3" v-model="data.form.dataset_requirement_json" placeholder='JSON 格式的数据集要求定义' />
+        <el-form-item v-if="data.checkReport" label="检查结果">
+          <div class="runtime-results" aria-live="polite">
+            <div v-for="item in data.checkReport.checks" :key="item.label">
+              <el-tag size="small" :type="item.passed ? 'success' : 'danger'">{{ item.passed ? '通过' : '失败' }}</el-tag>
+              {{ item.label }}{{ item.message ? `（${item.message}）` : '' }}
+            </div>
+          </div>
         </el-form-item>
       </el-form>
       <template #footer>
         <span class="dialog-footer">
+          <el-button :loading="data.checking" :disabled="!data.checkDatasetId || data.saving" @click="checkRuntime">检查运行配置</el-button>
           <el-button :disabled="data.saving" @click="data.formVisible = false">取 消</el-button>
-          <el-button type="primary" :loading="data.saving" @click="save">保 存</el-button>
+          <el-button type="primary" :loading="data.saving" :disabled="data.fromAdapter && !data.adapterKey" @click="save">保 存</el-button>
         </span>
       </template>
     </el-dialog>
@@ -252,7 +278,7 @@
 </template>
 
 <script setup>
-import { reactive, ref, computed } from "vue"
+import { reactive, ref, computed, watch } from "vue"
 import { SetUp, Plus, Edit, Delete } from "@element-plus/icons-vue"
 import request from "@/utils/request"
 import { ElMessage, ElMessageBox } from "element-plus"
@@ -285,6 +311,15 @@ const data = reactive({
   form: {},
   formVisible: false,
   saving: false,
+  fromAdapter: false,
+  adapterKey: '',
+  templates: [],
+  templatesLoading: false,
+  datasets: [],
+  datasetsLoading: false,
+  checkDatasetId: null,
+  checking: false,
+  checkReport: null,
   name: null,
   pageNum: 1,
   pageSize: 8,
@@ -302,6 +337,23 @@ const data = reactive({
     train_entrypoint: [{ required: true, message: '请输入训练入口脚本', trigger: 'blur' }],
   }
 })
+
+const checkDatasets = computed(() => {
+  const template = data.templates.find(item => item.abbreviation === data.adapterKey)
+  const names = template?.dataset_requirement_json?.dataset_names
+  return Array.isArray(names) && names.length
+    ? data.datasets.filter(item => names.includes(item.name))
+    : data.datasets
+})
+
+watch(() => [data.form.server_id, data.adapterKey], () => {
+  data.datasets = []
+  data.checkDatasetId = null
+})
+
+watch(() => [data.form, data.checkDatasetId, data.formVisible], () => {
+  data.checkReport = null
+}, { deep: true })
 
 const PAGE_HEADER_H = 54
 const TOOLBAR_H = 52
@@ -335,7 +387,7 @@ const loadServerOptions = async () => {
 
 loadServerOptions().catch(error => ElMessage.error(error.message)).finally(load)
 
-const handleAdd = () => {
+const handleAdd = async (fromAdapter = false) => {
   const defaultServer = data.serverOptions.find(item => item.isDefault) || data.serverOptions[0]
   data.form = {
     server_id: data.serverId || defaultServer?.id || 'primary',
@@ -345,10 +397,42 @@ const handleAdd = () => {
     protocol_version: '1.0',
     sse_enabled: true,
   }
+  data.fromAdapter = fromAdapter
+  data.adapterKey = ''
+  data.checkDatasetId = null
   data.formVisible = true
+  if (!fromAdapter) return
+  const form = data.form
+  data.templatesLoading = true
+  try {
+    const res = ensureSuccess(await request.get('/algorithm/adapter-templates'), '适配器模板加载失败')
+    data.templates = res.data || []
+    if (data.form === form && data.formVisible && data.templates.length === 1) {
+      data.adapterKey = data.templates[0].abbreviation
+      applyTemplate(data.adapterKey)
+    }
+  } catch (error) {
+    ElMessage.error(error.message)
+  } finally {
+    data.templatesLoading = false
+  }
+}
+
+const applyTemplate = key => {
+  const template = data.templates.find(item => item.abbreviation === key)
+  if (!template) return
+  for (const field of ['abbreviation', 'name', 'framework', 'train_entrypoint', 'inference_entrypoint', 'protocol_version']) {
+    data.form[field] = template[field] || ''
+  }
+  for (const field of JSON_FIELDS) {
+    data.form[field] = template[field] ? JSON.stringify(template[field], null, 2) : ''
+  }
 }
 
 const handleEdit = (row) => {
+  data.fromAdapter = false
+  data.adapterKey = ''
+  data.checkDatasetId = null
   data.form = JSON.parse(JSON.stringify(row))
   for (const key of JSON_FIELDS) {
     const val = data.form[key]
@@ -362,6 +446,54 @@ const handleEdit = (row) => {
 const ensureSuccess = (res, fallback) => {
   if (res.code !== '200') throw new Error(res.msg || fallback)
   return res
+}
+
+const loadCheckDatasets = async visible => {
+  if (!visible || !data.form.server_id || data.datasetsLoading) return
+  const serverId = data.form.server_id
+  const form = data.form
+  data.datasetsLoading = true
+  try {
+    const res = ensureSuccess(await request.get('/training/options', { params: { serverId } }), '数据集加载失败')
+    if (data.form === form && data.form.server_id === serverId) data.datasets = res.data.datasets || []
+  } catch (error) {
+    ElMessage.error(error.message)
+  } finally {
+    data.datasetsLoading = false
+  }
+}
+
+const runtimePayload = () => ({
+  abbreviation: data.form.abbreviation,
+  dataset_id: data.checkDatasetId,
+  server_id: data.form.server_id,
+  conda_env_path: data.form.conda_env_path,
+  working_directory: data.form.working_directory,
+  train_entrypoint: data.form.train_entrypoint,
+})
+
+const checkRuntime = async () => {
+  if (!data.checkDatasetId || data.checking) return
+  const payload = runtimePayload()
+  if (Object.values(payload).some(value => !String(value ?? '').trim())) {
+    ElMessage.warning('请填写算法简称、Conda 路径、工作目录和训练入口')
+    return
+  }
+  const form = data.form
+  data.checkReport = null
+  data.checking = true
+  try {
+    const res = ensureSuccess(await request.post('/algorithm/check-runtime', payload), '运行配置检查失败')
+    const current = runtimePayload()
+    if (data.form === form && data.formVisible && Object.keys(payload).every(key => current[key] === payload[key])) {
+      data.checkReport = res.data
+    }
+  } catch (error) {
+    const detail = error?.response?.data?.detail
+    ElMessage.error(Array.isArray(detail) ? '请检查路径格式和所选数据集' : (error.message || '运行配置检查失败'))
+  } finally {
+    data.checking = false
+  }
 }
 
 const buildInfoData = () => parseJsonFields({
@@ -470,6 +602,11 @@ const reset = () => {
 </script>
 
 <style lang="scss" scoped>
+.runtime-results {
+  display: grid;
+  gap: 4px;
+}
+
 .algo-page {
   height: calc(100vh - 80px);
   display: flex;

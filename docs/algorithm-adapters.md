@@ -43,6 +43,8 @@ algorithm_adapter_registry.register(MyAlgorithmAdapter())
 
 内置插件应在 `services/algorithm_adapters/__init__.py` 中显式注册。显式注册使可执行代码来源可审计，避免从数据库路径动态导入任意 Python 模块。
 
+实现 `registration_defaults()` 可以给「算法管理 → 从适配器创建」提供框架、入口、参数结构、资源需求和支持的数据集。页面自动填入适配器缩写与协议版本。管理员补齐远程 Conda 路径和工作目录，再选已有数据集进行「检查运行配置」。检查使用实际训练账号，覆盖 SSH、SFTP、远程文件可读性和控制、输出目录权限。保存后可在「算法训练」提交短任务验证实际运行。
+
 ## 远程 runner 协议
 
 适配器返回的 runner 必须支持既有的安全 argv：

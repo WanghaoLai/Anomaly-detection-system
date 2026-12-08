@@ -7,7 +7,7 @@
           <div class="header-title">工业视觉异常检测管理系统</div>
         </div>
       </div>
-      <div class="time-display">
+      <div v-if="TIME_DISPLAY_ENABLED" class="time-display">
         <el-icon><Clock /></el-icon>
         <span class="time-text">{{ currentTime }}</span>
       </div>
@@ -156,7 +156,7 @@ import request from "@/utils/request";
 import { clearAuthState, loadAuthenticatedUser } from "@/utils/auth";
 import { APP_VERSION } from "@/utils/version";
 
-const TIME_DISPLAY_ENABLED = true
+const TIME_DISPLAY_ENABLED = false
 
 const currentTime = ref('')
 let timer = null

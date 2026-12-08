@@ -53,19 +53,13 @@ def _now() -> datetime:
 
 
 def _age_seconds(value: datetime | None) -> float:
-    """以应用时钟计算时间戳距现在的秒数。
-
-    实测（MySQL 9.5 + 本项目 use_tz=True/timezone=Asia/Shanghai 配置）：
-    Tortoise 读回的是带正确时区的 aware datetime，Python 侧差值即为真实
-    间隔；而库内 TIMESTAMPDIFF(..., UTC_TIMESTAMP()) 会与本地墙钟存储
-    相差 8 小时、被 max(0, ...) 钳为 0，导致超时判定永不触发。数据库
-    时间字段的时长计算统一走本函数，不使用 SQL 方言的时间函数。
-    """
+    """推理时间字段按 UTC 落库，用 UTC 解释其读回值。"""
     if value is None:
         return 0.0
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return max(0.0, (_now() - value).total_seconds())
+    # MySQL DATETIME 不带时区。Tortoise 读取时附加配置的应用时区，
+    # 但字段中的墙钟值仍是写入时的 UTC，所以这里只校正时区标记。
+    recorded_utc = value.replace(tzinfo=timezone.utc)
+    return max(0.0, (_now() - recorded_utc).total_seconds())
 
 
 class InferenceExecutorError(RuntimeError):

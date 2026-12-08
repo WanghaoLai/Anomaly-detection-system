@@ -78,8 +78,20 @@ class GpuServerService:
                 asyncssh.connect(**self._connection_options()),
                 timeout=self.config["connect_timeout"],
             )
+        except TimeoutError as exc:
+            logger.warning(
+                "GPU server %s SSH connection timed out after %s seconds",
+                self.config.get("id", "primary"),
+                self.config["connect_timeout"],
+            )
+            raise GpuServerError("GPU 服务器 SSH 连接超时，请检查网络和 SSH 端口") from exc
         except Exception as exc:
-            logger.warning("GPU server SSH connection failed: %s", exc)
+            logger.warning(
+                "GPU server %s SSH connection failed (%s): %s",
+                self.config.get("id", "primary"),
+                type(exc).__name__,
+                exc,
+            )
             raise GpuServerError("无法连接 GPU 服务器") from exc
 
     async def _run(self, connection, command: str, check: bool = True):

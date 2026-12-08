@@ -53,6 +53,11 @@ DATASET_PROFILES = {
         "classes": {"01", "02", "03"},
         "layout": "directory",
     },
+    "Milk_box_phone": {
+        "loader": "milk",
+        "classes": {"milk_box"},
+        "layout": "directory",
+    },
 }
 EXPECTED_TOP_LEVEL_KEYS = {
     "version",
@@ -161,13 +166,13 @@ def validate_config(config: dict[str, Any], check_files: bool = True) -> dict[st
         )
 
     gpu_index = bounded_int(resources.get("gpu_index"), "resources.gpu_index", 0, 63)
-    epochs = bounded_int(training.get("epochs"), "training.epochs", 1, 10)
+    epochs = bounded_int(training.get("epochs"), "training.epochs", 1, 1000)
     batch_size = bounded_int(training.get("batch_size"), "training.batch_size", 1, 64)
     num_workers = bounded_int(training.get("num_workers"), "training.num_workers", 0, 32)
     resize = bounded_int(training.get("resize"), "training.resize", 64, 1024)
     image_size = bounded_int(training.get("image_size"), "training.image_size", 64, 1024)
     seed = bounded_int(training.get("seed"), "training.seed", 0, 2**31 - 1)
-    eval_every = bounded_int(training.get("eval_every"), "training.eval_every", 1, epochs)
+    eval_every = bounded_int(training.get("eval_every"), "training.eval_every", 1, min(100, epochs))
     learning_rate = training.get("learning_rate")
     if (
         isinstance(learning_rate, bool)
@@ -446,7 +451,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", required=True, type=Path, help="固定 JSON 配置路径")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true", help="仅检查配置与服务器路径")
-    mode.add_argument("--run", action="store_true", help="执行 5-10 epoch 训练")
+    mode.add_argument("--run", action="store_true", help="执行 1–1000 轮训练")
     parser.add_argument("--run-id", help="可选的唯一运行编号")
     return parser.parse_args()
 

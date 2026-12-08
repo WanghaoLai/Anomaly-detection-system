@@ -2,6 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 
 BACKEND_DIR = Path(__file__).parents[1] / "fastapi-app"
@@ -43,9 +44,17 @@ class TrainingExecutorServiceTests(unittest.TestCase):
         with self.assertRaises(AlgorithmAdapterError):
             self.adapter.validate_parameters({"classes": [{}]})
 
-    def test_rejects_more_than_ten_epochs(self):
-        with self.assertRaises(AlgorithmAdapterError):
-            self.adapter.validate_parameters({"epochs": 11})
+    def test_pbas_epoch_and_evaluation_limits(self):
+        values = self.adapter.validate_parameters({"epochs": 1000, "eval_every": 100})
+        self.assertEqual((values["epochs"], values["eval_every"]), (1000, 100))
+
+        for parameters in (
+            {"epochs": 0}, {"epochs": 1001},
+            {"epochs": 1000, "eval_every": 0}, {"epochs": 1000, "eval_every": 101},
+            {"epochs": 1, "eval_every": 2},
+        ):
+            with self.subTest(parameters=parameters), self.assertRaises(AlgorithmAdapterError):
+                self.adapter.validate_parameters(parameters)
 
     def test_normalizes_fixed_absolute_path(self):
         self.assertEqual(_absolute_path("/srv/PBAS/./main", "path"), "/srv/PBAS/main")
@@ -111,6 +120,25 @@ class TrainingExecutorReconcileTests(unittest.IsolatedAsyncioTestCase):
         result = await service.reconcile_job(queued_job)
 
         self.assertIs(result, queued_job)
+
+    async def test_does_not_mark_lost_when_runner_finishes_during_process_probe(self):
+        service = TrainingExecutorService()
+        job = SimpleNamespace(id=1, status="RUNNING", timeout_seconds=None, remote_run_dir="/runs/job")
+        connection = SimpleNamespace(start_sftp_client=AsyncMock())
+        with (
+            patch("services.training_executor_service.TrainingJob.get", AsyncMock(return_value=job)),
+            patch("services.training_executor_service.TrainingJob.filter") as update_job,
+            patch.object(service, "_adapter_for_job", AsyncMock()),
+            patch.object(service, "_sync_remote_log_with_sftp", AsyncMock()),
+            patch.object(service, "_remote_process_alive", AsyncMock(return_value=False)),
+            patch.object(service, "_read_text", AsyncMock(side_effect=[
+                '{"status":"RUNNING"}', '{}', '{"status":"SUCCEEDED","exit_code":0}',
+            ])) as read_remote,
+        ):
+            self.assertIs(await service.reconcile_job(job, connection=connection), job)
+
+        self.assertEqual(read_remote.await_count, 3)
+        update_job.assert_not_called()
 
 
 class TrainingLogParserTests(unittest.TestCase):

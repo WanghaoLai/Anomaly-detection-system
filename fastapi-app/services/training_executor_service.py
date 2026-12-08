@@ -176,6 +176,78 @@ class TrainingExecutorService:
         except Exception as exc:
             raise TrainingExecutorError("远程训练控制命令执行失败") from exc
 
+    async def check_runtime(
+        self,
+        *,
+        adapter: AlgorithmAdapter,
+        conda_env_path: str,
+        source_directory: str,
+        entrypoint: str,
+        dataset_root: str,
+        inference_config: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """用实际执行账号只读检查登记的远程路径和访问权限。"""
+        def file_check(path: str, mode: str) -> str:
+            quoted = shlex.quote(path)
+            return f"test -f {quoted} && test {mode} {quoted}"
+
+        def directory_check(path: str, mode: str) -> str:
+            quoted = shlex.quote(path)
+            return f"test -d {quoted} && test -x {quoted} && test {mode} {quoted}"
+
+        checks = [
+            ("Conda Python", file_check(posixpath.join(conda_env_path, "bin/python"), "-x")),
+            ("算法工作目录", directory_check(source_directory, "-r")),
+            ("训练入口", file_check(posixpath.join(source_directory, entrypoint), "-r")),
+            ("训练 runner", file_check(adapter.runner_path(self.config), "-r")),
+            ("数据集目录", directory_check(dataset_root, "-r")),
+            ("训练控制目录", directory_check(self.config["control_root"], "-w")),
+            ("训练输出目录", directory_check(self.config["output_root"], "-w")),
+        ]
+        if adapter.supports_inference:
+            checks.extend([
+                ("推理 runner", file_check(adapter.inference_runner_path(inference_config), "-r")),
+                ("推理控制目录", directory_check(inference_config["control_root"], "-w")),
+                ("推理输出目录", directory_check(inference_config["output_root"], "-w")),
+            ])
+
+        results: list[dict[str, Any]] = []
+        try:
+            connection = await self._connect()
+        except TrainingExecutorError as exc:
+            return [{"label": "SSH 连接", "passed": False, "message": str(exc)}]
+        results.append({"label": "SSH 连接", "passed": True})
+        try:
+            try:
+                async with asyncio.timeout(self.config["command_timeout"]):
+                    async with connection.start_sftp_client() as sftp:
+                        await sftp.stat(".")
+            except (asyncssh.Error, OSError, TimeoutError):
+                results.append({"label": "SFTP 访问", "passed": False, "message": "无法读取 SFTP 目录"})
+            else:
+                results.append({"label": "SFTP 访问", "passed": True})
+
+            command = "\n".join(
+                f"if {condition}; then printf 'ok\\n'; else printf 'failed\\n'; fi"
+                for _, condition in checks
+            )
+            try:
+                reply = await self._run(connection, command)
+                statuses = reply.stdout.splitlines()
+                if len(statuses) != len(checks) or set(statuses) - {"ok", "failed"}:
+                    raise TrainingExecutorError("远程路径检查返回了无效结果")
+            except TrainingExecutorError as exc:
+                results.append({"label": "远程路径检查", "passed": False, "message": str(exc)})
+            else:
+                results.extend(
+                    {"label": label, "passed": status == "ok"}
+                    for (label, _), status in zip(checks, statuses, strict=True)
+                )
+            return results
+        finally:
+            connection.close()
+            await connection.wait_closed()
+
     def _release_job_locks(self, job_id: int) -> None:
         """任务终态后回收 per-job 锁，避免长驻进程缓慢累积。
 
@@ -1975,6 +2047,14 @@ class TrainingExecutorService:
                 if not alive and (
                     not manifest or manifest.get("status") not in {"SUCCEEDED", "FAILED"}
                 ):
+                    # runner 可能在第一次读取清单和进程探测之间正常退出。
+                    # 终态文件在进程退出前写入，由下一轮统一收集最终日志和产物。
+                    final_manifest = _load_json_object(await self._read_text(
+                        sftp,
+                        posixpath.join(job.remote_run_dir or "", "manifest.json"),
+                    ))
+                    if final_manifest and final_manifest.get("status") in {"SUCCEEDED", "FAILED"}:
+                        return job
                     lost_status = "STOPPED" if job.status == "STOPPING" else "LOST"
                     updated = await TrainingJob.filter(
                         id=job.id,

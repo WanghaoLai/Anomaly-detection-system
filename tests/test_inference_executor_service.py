@@ -1,5 +1,6 @@
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -19,7 +20,10 @@ from models import (  # noqa: E402
     InferenceJob,
     TrainingJob,
 )
-from services.inference_executor_service import InferenceExecutorService  # noqa: E402
+from services.inference_executor_service import (  # noqa: E402
+    InferenceExecutorService,
+    _age_seconds,
+)
 from services.training_executor_service import (  # noqa: E402
     training_executor_service,
 )
@@ -102,6 +106,12 @@ def _running_job():
 
 
 class InferenceReconcileMissingManifestTests(unittest.IsolatedAsyncioTestCase):
+    def test_utc_mysql_timestamp_with_local_timezone_uses_elapsed_seconds(self):
+        started = datetime(2026, 11, 15, 7, 28, 17, tzinfo=timezone(timedelta(hours=8)))
+        now = datetime(2026, 11, 15, 7, 28, 19, tzinfo=timezone.utc)
+        with mock.patch("services.inference_executor_service._now", return_value=now):
+            self.assertEqual(_age_seconds(started), 2)
+
     async def _reconcile_with_sftp_error(self, error):
         service = InferenceExecutorService()
         job = _running_job()
