@@ -34,6 +34,31 @@ class GpuAccountAuthorizationTests(unittest.TestCase):
         with self.assertRaises(GpuServerError):
             service.resolve_linux_account("root")
 
+    def test_user_summary_contains_only_mapped_linux_account_processes(self):
+        service = self.service('{"alice":"gpu-alice"}')
+        summary = {
+            "gpuCount": 1,
+            "processes": [
+                {"pid": 1, "username": "gpu-alice", "processName": "python"},
+                {"pid": 2, "username": "gpu-bob", "processName": "python"},
+            ],
+        }
+
+        filtered = service.summary_for_user(summary, "alice")
+
+        self.assertEqual(filtered["gpuCount"], 1)
+        self.assertEqual([item["pid"] for item in filtered["processes"]], [1])
+        self.assertEqual(len(summary["processes"]), 2)
+
+    def test_unmapped_user_summary_fails_closed_to_no_processes(self):
+        summary = {
+            "processes": [{"pid": 1, "username": "gpu-alice"}],
+        }
+
+        filtered = self.service("{}").summary_for_user(summary, "alice")
+
+        self.assertEqual(filtered["processes"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

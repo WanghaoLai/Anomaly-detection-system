@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import posixpath
@@ -128,6 +129,7 @@ class TrainingExecutorService:
         self._stop_event = asyncio.Event()
         self._reconcile_lock = asyncio.Lock()
         self._dispatch_lock = asyncio.Lock()
+        self._submit_lock = asyncio.Lock()
         self._log_sync_locks: dict[int, asyncio.Lock] = {}
         self._event_locks: dict[int, asyncio.Lock] = {}
 
@@ -174,6 +176,78 @@ class TrainingExecutorService:
         except Exception as exc:
             raise TrainingExecutorError("远程训练控制命令执行失败") from exc
 
+    async def check_runtime(
+        self,
+        *,
+        adapter: AlgorithmAdapter,
+        conda_env_path: str,
+        source_directory: str,
+        entrypoint: str,
+        dataset_root: str,
+        inference_config: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """用实际执行账号只读检查登记的远程路径和访问权限。"""
+        def file_check(path: str, mode: str) -> str:
+            quoted = shlex.quote(path)
+            return f"test -f {quoted} && test {mode} {quoted}"
+
+        def directory_check(path: str, mode: str) -> str:
+            quoted = shlex.quote(path)
+            return f"test -d {quoted} && test -x {quoted} && test {mode} {quoted}"
+
+        checks = [
+            ("Conda Python", file_check(posixpath.join(conda_env_path, "bin/python"), "-x")),
+            ("算法工作目录", directory_check(source_directory, "-r")),
+            ("训练入口", file_check(posixpath.join(source_directory, entrypoint), "-r")),
+            ("训练 runner", file_check(adapter.runner_path(self.config), "-r")),
+            ("数据集目录", directory_check(dataset_root, "-r")),
+            ("训练控制目录", directory_check(self.config["control_root"], "-w")),
+            ("训练输出目录", directory_check(self.config["output_root"], "-w")),
+        ]
+        if adapter.supports_inference:
+            checks.extend([
+                ("推理 runner", file_check(adapter.inference_runner_path(inference_config), "-r")),
+                ("推理控制目录", directory_check(inference_config["control_root"], "-w")),
+                ("推理输出目录", directory_check(inference_config["output_root"], "-w")),
+            ])
+
+        results: list[dict[str, Any]] = []
+        try:
+            connection = await self._connect()
+        except TrainingExecutorError as exc:
+            return [{"label": "SSH 连接", "passed": False, "message": str(exc)}]
+        results.append({"label": "SSH 连接", "passed": True})
+        try:
+            try:
+                async with asyncio.timeout(self.config["command_timeout"]):
+                    async with connection.start_sftp_client() as sftp:
+                        await sftp.stat(".")
+            except (asyncssh.Error, OSError, TimeoutError):
+                results.append({"label": "SFTP 访问", "passed": False, "message": "无法读取 SFTP 目录"})
+            else:
+                results.append({"label": "SFTP 访问", "passed": True})
+
+            command = "\n".join(
+                f"if {condition}; then printf 'ok\\n'; else printf 'failed\\n'; fi"
+                for _, condition in checks
+            )
+            try:
+                reply = await self._run(connection, command)
+                statuses = reply.stdout.splitlines()
+                if len(statuses) != len(checks) or set(statuses) - {"ok", "failed"}:
+                    raise TrainingExecutorError("远程路径检查返回了无效结果")
+            except TrainingExecutorError as exc:
+                results.append({"label": "远程路径检查", "passed": False, "message": str(exc)})
+            else:
+                results.extend(
+                    {"label": label, "passed": status == "ok"}
+                    for (label, _), status in zip(checks, statuses, strict=True)
+                )
+            return results
+        finally:
+            connection.close()
+            await connection.wait_closed()
+
     def _release_job_locks(self, job_id: int) -> None:
         """任务终态后回收 per-job 锁，避免长驻进程缓慢累积。
 
@@ -184,6 +258,173 @@ class TrainingExecutorService:
             lock = locks.get(job_id)
             if lock is not None and not lock.locked():
                 locks.pop(job_id, None)
+
+    @staticmethod
+    def _remote_process_ids(
+        job: TrainingJob,
+        runtime: dict[str, Any],
+    ) -> tuple[int | None, tuple[int, ...]]:
+        """返回可信的进程组和进程 ID；所有值都必须是大于 1 的整数。"""
+
+        def valid_pid(value: Any) -> int | None:
+            try:
+                pid = int(value or 0)
+            except (TypeError, ValueError):
+                return None
+            return pid if pid > 1 else None
+
+        process_pgid = valid_pid(runtime.get("process_pgid") or job.process_pgid)
+        candidates = (
+            runtime.get("worker_pid") or job.worker_pid,
+            runtime.get("process_pid") or job.process_pid,
+            job.launcher_pid,
+        )
+        process_ids = tuple(dict.fromkeys(
+            pid for value in candidates if (pid := valid_pid(value)) is not None
+        ))
+        return process_pgid, process_ids
+
+    @staticmethod
+    def _verified_process_command(
+        process_id: int,
+        job_no: str,
+        action: str,
+    ) -> str:
+        """只对携带当前任务身份标记的 Linux 进程执行操作。
+
+        PID/PGID 会被内核复用，数字本身不是进程身份。启动器通过环境变量把
+        唯一 job_no 传给 runner 及其所有子进程；历史 runner 则可由命令行中
+        的独立 run-id 参数安全识别。身份检查和操作放在同一个远端 shell 中，
+        尽量缩小检查后进程退出导致的竞态窗口。
+        """
+        pid = int(process_id)
+        if pid <= 1:
+            raise TrainingExecutorError("远程进程编号无效")
+        normalized_job_no = str(job_no).strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", normalized_job_no):
+            raise TrainingExecutorError("任务编号无法用于远程进程身份校验")
+        if not action or "\n" in action or "\r" in action:
+            raise TrainingExecutorError("远程进程操作无效")
+        proc_root = f"/proc/{pid}"
+        env_marker = shlex.quote(f"ANOMALY_JOB_ID={normalized_job_no}")
+        run_id_token = shlex.quote(normalized_job_no)
+        return (
+            "matched=0; "
+            f"if [ -r {proc_root}/environ ] && "
+            f"/usr/bin/tr '\\000' '\\n' < {proc_root}/environ "
+            f"| /usr/bin/grep -Fqx -- {env_marker}; then matched=1; "
+            f"elif [ -r {proc_root}/cmdline ] && "
+            f"/usr/bin/tr '\\000' '\\n' < {proc_root}/cmdline "
+            f"| /usr/bin/grep -Fqx -- {run_id_token}; then matched=1; fi; "
+            f"if [ \"$matched\" -eq 1 ]; then {action}; else exit 3; fi"
+        )
+
+    async def _verified_process_alive(
+        self,
+        connection,
+        process_id: int,
+        job_no: str,
+        *,
+        process_group: bool = False,
+    ) -> bool:
+        target = f"-- -{int(process_id)}" if process_group else str(int(process_id))
+        result = await self._run(
+            connection,
+            self._verified_process_command(
+                process_id,
+                job_no,
+                f"/bin/kill -0 {target}",
+            ),
+            check=False,
+        )
+        return result.exit_status == 0
+
+    async def _signal_verified_process(
+        self,
+        connection,
+        process_id: int,
+        job_no: str,
+        signal_name: str,
+        *,
+        process_group: bool = False,
+    ) -> bool:
+        if signal_name not in {"TERM", "KILL"}:
+            raise TrainingExecutorError("不支持的远程进程信号")
+        target = f"-- -{int(process_id)}" if process_group else str(int(process_id))
+        result = await self._run(
+            connection,
+            self._verified_process_command(
+                process_id,
+                job_no,
+                f"/bin/kill -{signal_name} {target}",
+            ),
+            check=False,
+        )
+        return result.exit_status == 0
+
+    async def _signal_remote_processes(
+        self,
+        connection,
+        job: TrainingJob,
+        runtime: dict[str, Any],
+        signal_name: str,
+    ) -> None:
+        """向进程组及已知成员发信号，避免启动器退出后遗漏训练子进程。"""
+        process_pgid, process_ids = self._remote_process_ids(job, runtime)
+        if process_pgid is not None:
+            await self._signal_verified_process(
+                connection,
+                process_pgid,
+                job.job_no,
+                signal_name,
+                process_group=True,
+            )
+        for process_id in process_ids:
+            await self._signal_verified_process(
+                connection,
+                process_id,
+                job.job_no,
+                signal_name,
+            )
+
+    async def _remote_process_alive(
+        self,
+        connection,
+        job: TrainingJob,
+        runtime: dict[str, Any],
+    ) -> bool:
+        """只要进程组或任一已知进程仍存在，就继续保留 GPU 租约。"""
+        process_pgid, process_ids = self._remote_process_ids(job, runtime)
+        if process_pgid is not None:
+            if await self._verified_process_alive(
+                connection,
+                process_pgid,
+                job.job_no,
+                process_group=True,
+            ):
+                return True
+        for process_id in process_ids:
+            if await self._verified_process_alive(
+                connection,
+                process_id,
+                job.job_no,
+            ):
+                return True
+        return False
+
+    def _force_kill_due(self, job: TrainingJob) -> bool:
+        if job.status != "STOPPING" or job.stop_requested_at is None:
+            return False
+        if _age_seconds(job.stop_requested_at) < max(
+            1.0, float(self.config["stop_grace_seconds"])
+        ):
+            return False
+        return (
+            job.force_kill_sent_at is None
+            or _age_seconds(job.force_kill_sent_at) >= max(
+                1.0, float(self.config["force_kill_retry_seconds"])
+            )
+        )
 
     async def _event(
         self,
@@ -363,16 +604,6 @@ class TrainingExecutorService:
             raise TrainingExecutorError("数据库数据集路径与管理员白名单不一致")
         return algorithm, dataset, runtime, dataset_runtime, adapter
 
-    @staticmethod
-    def _validated_parameters(parameters: dict[str, Any]) -> dict[str, Any]:
-        """PBAS 旧调用入口；新代码必须通过当前算法适配器校验。"""
-        try:
-            return algorithm_adapter_registry.require("PBAS").validate_parameters(
-                parameters
-            )
-        except (AlgorithmAdapterError, KeyError) as exc:
-            raise TrainingExecutorError(str(exc)) from exc
-
     async def _gpu_free_memory(self) -> dict[int, int]:
         connection = await self._connect()
         try:
@@ -422,34 +653,6 @@ class TrainingExecutorService:
             )
         return selected
 
-    def _build_remote_config(
-        self,
-        runtime: dict[str, Any],
-        dataset_runtime: dict[str, Any],
-        parameters: dict[str, Any],
-        gpu_index: int,
-    ) -> dict[str, Any]:
-        """PBAS 旧调用入口，保留既有单元测试和内部调用兼容性。"""
-        adapter = algorithm_adapter_registry.require("PBAS")
-        return adapter.build_remote_config(
-            runtime=runtime,
-            dataset_name="MVTec AD",
-            dataset_runtime=dataset_runtime,
-            parameters=parameters,
-            gpu_index=gpu_index,
-            output_root=self.config["output_root"],
-        )
-
-    @staticmethod
-    def _validate_adapter_parameters(
-        adapter: AlgorithmAdapter,
-        parameters: dict[str, Any],
-    ) -> dict[str, Any]:
-        try:
-            return adapter.validate_parameters(parameters)
-        except AlgorithmAdapterError as exc:
-            raise TrainingExecutorError(str(exc)) from exc
-
     @staticmethod
     def _validate_adapter_job_parameters(
         adapter: AlgorithmAdapter,
@@ -477,6 +680,8 @@ class TrainingExecutorService:
         retry_of_job_id: int | None = None,
         attempt: int = 1,
     ) -> TrainingJob:
+        if not self.enabled:
+            raise TrainingExecutorError("训练执行器未启用或配置不完整")
         algorithm, dataset, runtime, dataset_runtime, adapter = (
             await self._resolve_whitelisted_runtime(algorithm_id, dataset_id, server_id)
         )
@@ -491,63 +696,78 @@ class TrainingExecutorService:
             raise TrainingExecutorError("请求的 GPU 不在管理员白名单中")
         job_no = str(uuid.uuid4())
         owner_model = Admin if owner["role"] == "管理员" else User
-        async with in_transaction() as connection:
-            principal = await owner_model.filter(id=owner["user_id"]).using_db(
-                connection
-            ).select_for_update().first()
-            if principal is None:
-                raise TrainingExecutorError("任务所有者不存在或已被删除")
-            pending_count = await TrainingJob.filter(
-                owner_id=owner["user_id"],
-                owner_role=owner["role"],
-                server_id=server_id,
-                status__in=ACTIVE_STATUSES,
-            ).using_db(connection).count()
-            if pending_count >= self.config["max_pending_jobs_per_user"]:
-                raise TrainingExecutorError(
-                    f"每个用户最多保留 {self.config['max_pending_jobs_per_user']} 个活动或排队任务"
-                )
-            job = await TrainingJob.create(
-                using_db=connection,
-                job_no=job_no,
-                owner_id=owner["user_id"],
-                owner_role=owner["role"],
-                server_id=server_id,
-                algorithm_id=algorithm.id,
-                dataset_id=dataset.id,
-                status="QUEUED",
-                config_json={
-                    "server_id": algorithm.algorithm_info.server_id,
-                    "parameters": validated,
-                    "requested_gpu": requested_gpu,
-                    "adapter": {
-                        "key": adapter.key,
-                        "protocol_version": adapter.protocol_version,
+        # 生产部署使用单 worker；提交锁让不同账号的并发请求也在同一个
+        # 全局容量检查点串行化，避免按用户锁无法阻止的总量竞态。
+        async with self._submit_lock:
+            async with in_transaction() as connection:
+                principal = await owner_model.filter(id=owner["user_id"]).using_db(
+                    connection
+                ).select_for_update().first()
+                if principal is None:
+                    raise TrainingExecutorError("任务所有者不存在或已被删除")
+                active_query = TrainingJob.filter(
+                    server_id=server_id,
+                    status__in=ACTIVE_STATUSES,
+                ).using_db(connection)
+                total_pending = await active_query.count()
+                if total_pending >= self.config["max_pending_jobs_total"]:
+                    raise TrainingExecutorError("系统训练队列已满，请稍后再试")
+                pending_count = await active_query.filter(
+                    owner_id=owner["user_id"],
+                    owner_role=owner["role"],
+                ).count()
+                if pending_count >= self.config["max_pending_jobs_per_user"]:
+                    raise TrainingExecutorError(
+                        f"每个用户最多保留 {self.config['max_pending_jobs_per_user']} 个活动或排队任务"
+                    )
+                job = await TrainingJob.create(
+                    using_db=connection,
+                    job_no=job_no,
+                    owner_id=owner["user_id"],
+                    owner_role=owner["role"],
+                    server_id=server_id,
+                    algorithm_id=algorithm.id,
+                    dataset_id=dataset.id,
+                    status="QUEUED",
+                    config_json={
+                        "server_id": algorithm.algorithm_info.server_id,
+                        "parameters": validated,
+                        "requested_gpu": requested_gpu,
+                        "adapter": {
+                            "key": adapter.key,
+                            "protocol_version": adapter.protocol_version,
+                        },
                     },
-                },
-                retry_of_job_id=retry_of_job_id,
-                attempt=attempt,
-                total_epochs=adapter.total_epochs(validated),
-                timeout_seconds=self.config["max_runtime_seconds"],
-            )
-        await self._event(
-            job.id,
-            "JOB_CREATED",
-            "训练任务已进入队列",
-            {"retry_of_job_id": retry_of_job_id, "attempt": attempt},
-        )
-        await self.audit(
-            job.id,
-            "JOB_CREATE",
-            owner,
-            "创建训练任务",
-            {
-                "server_id": algorithm.algorithm_info.server_id,
-                "algorithm_id": algorithm.id,
-                "dataset_id": dataset.id,
-                "requested_gpu": requested_gpu,
-            },
-        )
+                    retry_of_job_id=retry_of_job_id,
+                    attempt=attempt,
+                    total_epochs=adapter.total_epochs(validated),
+                    timeout_seconds=self.config["max_runtime_seconds"],
+                )
+                # 任务、首条事件和创建审计必须一起提交：任一写入失败时
+                # 请求失败且任务不存在，避免用户收到失败后重试产生重复任务。
+                await TrainingEvent.create(
+                    using_db=connection,
+                    job_id=job.id,
+                    sequence=1,
+                    event_type="JOB_CREATED",
+                    message="训练任务已进入队列",
+                    payload_json={"retry_of_job_id": retry_of_job_id, "attempt": attempt},
+                )
+                await TrainingAudit.create(
+                    using_db=connection,
+                    job_id=job.id,
+                    actor_id=owner["user_id"],
+                    actor_role=owner["role"],
+                    action="JOB_CREATE",
+                    result="SUCCESS",
+                    message="创建训练任务",
+                    payload_json={
+                        "server_id": algorithm.algorithm_info.server_id,
+                        "algorithm_id": algorithm.id,
+                        "dataset_id": dataset.id,
+                        "requested_gpu": requested_gpu,
+                    },
+                )
         return job
 
     async def dispatch_job(self, job_id: int) -> TrainingJob:
@@ -609,33 +829,52 @@ class TrainingExecutorService:
             )
             raise
         except asyncio.CancelledError:
-            updated = await TrainingJob.filter(id=job.id, status="STARTING").update(
-                status="FAILED",
-                assigned_gpu=None,
-                failure_code="LAUNCH_CANCELED",
-                failure_reason="训练任务启动被取消",
-                finished_at=_utc_now(),
-            )
-            if updated:
-                await gpu_lease_coordinator.release("TRAINING", job.id)
+            current = await TrainingJob.get(id=job.id)
+            if current.status == "STARTING" and current.remote_control_dir:
+                # 启动意图已落库后无法从取消异常判断 nohup
+                # 是否已执行。保留状态与租约，由对账读取远端 PID
+                # 标记或确认进程不存在后再收敛。
+                await TrainingJob.filter(id=job.id, status="STARTING").update(
+                    failure_code="LAUNCH_STATE_UNKNOWN",
+                    failure_reason="训练任务启动被取消，正在确认远端进程状态",
+                )
+            else:
+                updated = await TrainingJob.filter(id=job.id, status="STARTING").update(
+                    status="FAILED",
+                    assigned_gpu=None,
+                    failure_code="LAUNCH_CANCELED",
+                    failure_reason="训练任务启动被取消",
+                    finished_at=_utc_now(),
+                )
+                if updated:
+                    await gpu_lease_coordinator.release("TRAINING", job.id)
             raise
         except Exception as exc:
-            updated = await TrainingJob.filter(id=job.id, status="STARTING").update(
-                status="FAILED",
-                assigned_gpu=None,
-                failure_code="LAUNCH_FAILED",
-                failure_reason=str(exc),
-                finished_at=_utc_now(),
-            )
-            if updated:
-                await gpu_lease_coordinator.release("TRAINING", job.id)
-                await self._event(job.id, "LAUNCH_FAILED", str(exc))
-                await self.audit(
-                    job.id,
-                    "LAUNCH_FAILED",
-                    message=str(exc),
-                    result="FAILED",
+            current = await TrainingJob.get(id=job.id)
+            if current.status == "STARTING" and current.remote_control_dir:
+                await TrainingJob.filter(id=job.id, status="STARTING").update(
+                    failure_code="LAUNCH_STATE_UNKNOWN",
+                    failure_reason=(
+                        f"远端启动结果待确认：{exc}"
+                    )[:1000],
                 )
+            else:
+                updated = await TrainingJob.filter(id=job.id, status="STARTING").update(
+                    status="FAILED",
+                    assigned_gpu=None,
+                    failure_code="LAUNCH_FAILED",
+                    failure_reason=str(exc),
+                    finished_at=_utc_now(),
+                )
+                if updated:
+                    await gpu_lease_coordinator.release("TRAINING", job.id)
+                    await self._event(job.id, "LAUNCH_FAILED", str(exc))
+                    await self.audit(
+                        job.id,
+                        "LAUNCH_FAILED",
+                        message=str(exc),
+                        result="FAILED",
+                    )
             raise
         return await TrainingJob.get(id=job.id)
 
@@ -726,6 +965,7 @@ class TrainingExecutorService:
         control_dir = posixpath.join(control_root, job.job_no)
         config_path = posixpath.join(control_dir, "config.json")
         bootstrap_log = posixpath.join(control_dir, "bootstrap.log")
+        launch_pid_path = posixpath.join(control_dir, "launch.pid")
         remote_run_dir = posixpath.join(isolated_output_root, job.job_no)
         try:
             remote_config = adapter.build_remote_config(
@@ -739,35 +979,6 @@ class TrainingExecutorService:
         except AlgorithmAdapterError as exc:
             raise TrainingExecutorError(str(exc)) from exc
         python_path = posixpath.join(runtime["conda_env_path"], "bin/python")
-
-        connection = await self._connect()
-        try:
-            sftp = await connection.start_sftp_client()
-            await sftp.makedirs(control_dir, exist_ok=True)
-            async with sftp.open(config_path, "w") as config_file:
-                await config_file.write(
-                    json.dumps(remote_config, ensure_ascii=False, indent=2) + "\n"
-                )
-            argv = [
-                python_path,
-                runner_path,
-                "--config",
-                config_path,
-                "--run",
-                "--run-id",
-                job.job_no,
-            ]
-            quoted = " ".join(shlex.quote(item) for item in argv)
-            command = (
-                f"/usr/bin/nohup /usr/bin/setsid {quoted} "
-                f"> {shlex.quote(bootstrap_log)} 2>&1 < /dev/null "
-                "& printf '%s' $!"
-            )
-            result = await self._run(connection, command)
-            launcher_pid = int(result.stdout.strip())
-        finally:
-            connection.close()
-            await connection.wait_closed()
 
         snapshot = {
             "executor_protocol": "adapter-v1",
@@ -788,6 +999,55 @@ class TrainingExecutorService:
             "gpu_index": gpu_index,
             "launcher": "nohup+setsid",
         }
+
+        connection = await self._connect()
+        try:
+            sftp = await connection.start_sftp_client()
+            await sftp.makedirs(control_dir, exist_ok=True)
+            async with sftp.open(config_path, "w") as config_file:
+                await config_file.write(
+                    json.dumps(remote_config, ensure_ascii=False, indent=2) + "\n"
+                )
+            # 先持久化可对账的远端坐标，再产生远端副作用。
+            # 如果服务在 nohup 返回前崩溃，新执行器仍能找到
+            # launch.pid 并接管该进程，不会误放 GPU 租约。
+            intent_updated = await TrainingJob.filter(
+                id=job.id,
+                status="STARTING",
+            ).update(
+                remote_control_dir=control_dir,
+                remote_run_dir=remote_run_dir,
+                runtime_snapshot_json=snapshot,
+                last_reconciled_at=_utc_now(),
+            )
+            if intent_updated != 1:
+                raise TrainingExecutorError("训练任务启动前状态已变化")
+            argv = [
+                python_path,
+                runner_path,
+                "--config",
+                config_path,
+                "--run",
+                "--run-id",
+                job.job_no,
+            ]
+            quoted = " ".join(shlex.quote(item) for item in argv)
+            launch_pid_tmp = f"{launch_pid_path}.tmp"
+            command = (
+                f"/usr/bin/nohup /usr/bin/setsid /usr/bin/env "
+                f"ANOMALY_JOB_ID={shlex.quote(job.job_no)} {quoted} "
+                f"> {shlex.quote(bootstrap_log)} 2>&1 < /dev/null "
+                f"& launcher=$!; printf '%s\\n' \"$launcher\" > "
+                f"{shlex.quote(launch_pid_tmp)}; /bin/mv -f "
+                f"{shlex.quote(launch_pid_tmp)} {shlex.quote(launch_pid_path)}; "
+                "printf '%s' \"$launcher\""
+            )
+            result = await self._run(connection, command)
+            launcher_pid = int(result.stdout.strip())
+        finally:
+            connection.close()
+            await connection.wait_closed()
+
         updated = await TrainingJob.filter(id=job.id, status="STARTING").update(
             status="RUNNING",
             launcher_pid=launcher_pid,
@@ -810,7 +1070,7 @@ class TrainingExecutorService:
                 runtime_snapshot_json=snapshot,
             )
             try:
-                await self._terminate_launcher(launcher_pid)
+                await self._terminate_launcher(launcher_pid, job.job_no)
             except Exception:
                 logger.exception("回收状态已变化的训练启动进程失败: %s", job.job_no)
             raise TrainingExecutorError("训练任务启动期间状态已变化，远程进程已请求停止")
@@ -859,19 +1119,23 @@ class TrainingExecutorService:
         """按 (指标名, epoch) 批量 upsert，替代逐条查询的 N+1 写入。"""
         if not values:
             return
+        keyed_values = {
+            self._metric_key(name, epoch, None): (name, epoch, value)
+            for (name, epoch), value in values.items()
+        }
         existing = await TrainingMetric.filter(
             job_id=job_id,
-            metric_name__in={name for name, _ in values},
-            step__isnull=True,
+            metric_key__in=set(keyed_values),
         )
         updates = []
-        matched: set[tuple[str, int | None]] = set()
+        matched: set[str] = set()
         for metric in existing:
-            key = (metric.metric_name, metric.epoch)
-            if key in values and key not in matched:
+            key = metric.metric_key
+            if key in keyed_values and key not in matched:
                 matched.add(key)
-                if metric.metric_value != values[key]:
-                    metric.metric_value = values[key]
+                desired_value = keyed_values[key][2]
+                if metric.metric_value != desired_value:
+                    metric.metric_value = desired_value
                     updates.append(metric)
         if updates:
             await TrainingMetric.bulk_update(updates, fields=["metric_value"])
@@ -881,12 +1145,27 @@ class TrainingExecutorService:
                 metric_name=name,
                 metric_value=value,
                 epoch=epoch,
+                metric_key=key,
             )
-            for (name, epoch), value in values.items()
-            if (name, epoch) not in matched
+            for key, (name, epoch, value) in keyed_values.items()
+            if key not in matched
         ]
         if creations:
-            await TrainingMetric.bulk_create(creations)
+            # 多个 worker 可能同时看不到同一指标；数据库唯一键负责裁决。
+            await TrainingMetric.bulk_create(creations, ignore_conflicts=True)
+
+    @staticmethod
+    def _metric_key(
+        metric_name: str,
+        epoch: int | None,
+        step: int | None,
+    ) -> str:
+        identity = (
+            f"{len(metric_name)}:{metric_name}:"
+            f"{epoch if epoch is not None else 'null'}:"
+            f"{step if step is not None else 'null'}"
+        )
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
     async def _persist_parsed_log_lines(
         self,
@@ -1037,20 +1316,13 @@ class TrainingExecutorService:
                 text_artifacts[relative] = value
         final_metrics = adapter.extract_final_metrics(text_artifacts)
         if final_metrics:
-            metric_names = {name for name, _, _ in final_metrics}
-            await TrainingMetric.filter(
-                job_id=job.id,
-                metric_name__in=metric_names,
-            ).delete()
-            await TrainingMetric.bulk_create([
-                TrainingMetric(
-                    job_id=job.id,
-                    metric_name=name,
-                    metric_value=value,
-                    epoch=epoch,
-                )
-                for name, value, epoch in final_metrics
-            ])
+            await self._upsert_metrics(
+                job.id,
+                {
+                    (name, epoch): value
+                    for name, value, epoch in final_metrics
+                },
+            )
 
         artifact_items = {
             str(item.get("path", "")): {
@@ -1096,7 +1368,7 @@ class TrainingExecutorService:
 
     async def ensure_artifact_catalog(self, job: TrainingJob) -> None:
         if (
-            job.cleanup_status == "CLEANED"
+            job.cleanup_status != "RETAINED"
             or not job.remote_run_dir
             or await TrainingArtifact.filter(
                 job_id=job.id,
@@ -1112,10 +1384,15 @@ class TrainingExecutorService:
                 posixpath.join(job.remote_run_dir, "manifest.json"),
             )
             if manifest_text:
+                manifest = _load_json_object(manifest_text)
+                if manifest is None:
+                    raise TrainingExecutorError(
+                        "远程 manifest.json 已损坏或内容不是 JSON 对象"
+                    )
                 await self._collect_terminal_data(
                     job,
                     sftp,
-                    json.loads(manifest_text),
+                    manifest,
                 )
         finally:
             connection.close()
@@ -1142,7 +1419,7 @@ class TrainingExecutorService:
         artifact: TrainingArtifact,
     ) -> int:
         if (
-            job.cleanup_status == "CLEANED"
+            job.cleanup_status != "RETAINED"
             or not artifact.downloadable
             or not job.remote_run_dir
             or not safe_artifact_path(job.remote_run_dir, artifact.remote_path)
@@ -1180,13 +1457,13 @@ class TrainingExecutorService:
     async def cleanup_job_artifacts(
         self,
         job: TrainingJob,
-        actor: dict[str, Any],
+        actor: dict[str, Any] | None,
     ) -> TrainingJob:
         if job.status not in TERMINAL_STATUSES:
             raise TrainingExecutorError("只能清理已结束任务")
         if await InferenceJob.filter(
             training_job_id=job.id,
-            status__in={"QUEUED", "STARTING", "RUNNING"},
+            status__in={"QUEUED", "STARTING", "RUNNING", "STOPPING"},
         ).exists():
             raise TrainingExecutorError("该训练任务仍有活动推理任务，暂不能清理产物")
         if job.cleanup_status == "CLEANED":
@@ -1226,6 +1503,19 @@ class TrainingExecutorService:
             or posixpath.normpath(job.remote_control_dir or "") != expected_control
         ):
             raise TrainingExecutorError("任务目录不符合受控清理边界")
+        if job.cleanup_status == "RETAINED":
+            updated = await TrainingJob.filter(
+                id=job.id,
+                cleanup_status="RETAINED",
+            ).update(cleanup_status="CLEANING", cleaned_at=None)
+            if updated != 1:
+                job = await TrainingJob.get(id=job.id)
+                if job.cleanup_status == "CLEANED":
+                    return job
+                if job.cleanup_status != "CLEANING":
+                    raise TrainingExecutorError("训练产物清理状态已变化")
+        elif job.cleanup_status != "CLEANING":
+            raise TrainingExecutorError("训练产物清理状态无效")
         connection = await self._connect()
         try:
             command = (
@@ -1236,11 +1526,22 @@ class TrainingExecutorService:
         finally:
             connection.close()
             await connection.wait_closed()
-        await TrainingArtifact.filter(job_id=job.id).update(downloadable=False)
-        await TrainingJob.filter(id=job.id).update(
-            cleanup_status="CLEANED",
-            cleaned_at=_utc_now(),
-        )
+        async with in_transaction() as connection:
+            await TrainingArtifact.filter(job_id=job.id).using_db(connection).update(
+                downloadable=False
+            )
+            finalized = await TrainingJob.filter(
+                id=job.id,
+                cleanup_status="CLEANING",
+            ).using_db(connection).update(
+                cleanup_status="CLEANED",
+                cleaned_at=_utc_now(),
+            )
+            if finalized != 1:
+                current = await TrainingJob.get(id=job.id).using_db(connection)
+                if current.cleanup_status != "CLEANED":
+                    raise TrainingExecutorError("训练产物清理终态写入失败")
+                return current
         await self._event(job.id, "ARTIFACTS_CLEANED", "远程训练目录已清理")
         await self.audit(
             job.id,
@@ -1249,6 +1550,21 @@ class TrainingExecutorService:
             "管理员清理远程训练目录",
         )
         return await TrainingJob.get(id=job.id)
+
+    async def recover_pending_cleanups(self) -> None:
+        """继续数据库已提交、远程删除或终态提交尚未完成的清理。"""
+        jobs = await TrainingJob.filter(
+            server_id=self.server_id,
+            status__in=TERMINAL_STATUSES,
+            cleanup_status="CLEANING",
+        ).order_by("id")
+        for job in jobs:
+            try:
+                await self.cleanup_job_artifacts(job, None)
+            except Exception:
+                # 保留 CLEANING，下一轮继续执行幂等 rm；在最终提交前下载
+                # 和新推理均保持关闭，避免暴露半清理状态。
+                logger.exception("恢复训练产物清理失败: %s", job.job_no)
 
     async def archive_job(
         self,
@@ -1470,12 +1786,114 @@ class TrainingExecutorService:
             job = await TrainingJob.get(id=job.id)
             if job.status in TERMINAL_STATUSES or job.status == "QUEUED":
                 return job
+            if job.status == "STOPPING" and job.stop_requested_at is None:
+                # 兼容迁移前已处于 STOPPING 的任务：从首次看到它开始计算宽限期，
+                # 避免升级部署后立刻向仍在正常收尾的进程发送 SIGKILL。
+                await TrainingJob.filter(
+                    id=job.id,
+                    status="STOPPING",
+                    stop_requested_at=None,
+                ).update(stop_requested_at=_utc_now())
+                job = await TrainingJob.get(id=job.id)
+            if (
+                job.status == "STOPPING"
+                and not job.launcher_pid
+                and job.remote_control_dir
+            ):
+                # stop_job 可能发生在远端 nohup 已提交、launcher PID 尚未返回的
+                # 窗口。此时“数据库没有 PID”不等于“远端没有进程”。先复用启动
+                # 标记恢复逻辑；在启动确认窗口结束前始终保留任务状态和 GPU 租约。
+                owns_launch_connection = connection is None
+                if owns_launch_connection:
+                    connection = await self._connect()
+                try:
+                    launcher_pid, confirmed_absent = (
+                        await self._resolve_starting_launcher(
+                            connection,
+                            job.job_no,
+                            job.remote_control_dir,
+                        )
+                    )
+                    if launcher_pid is not None:
+                        updated = await TrainingJob.filter(
+                            id=job.id,
+                            status="STOPPING",
+                            launcher_pid__isnull=True,
+                        ).update(launcher_pid=launcher_pid)
+                        job = await TrainingJob.get(id=job.id)
+                        if updated:
+                            # 最初的停止请求可能早于 launch.pid 出现，因此必须在
+                            # 恢复 PID 后补发 TERM，而不是等待宽限期后直接 KILL。
+                            await self._signal_remote_processes(
+                                connection,
+                                job,
+                                {},
+                                "TERM",
+                            )
+                            await self._event(
+                                job.id,
+                                "STOP_LAUNCHER_RECOVERED",
+                                f"停止期间恢复远程启动进程 PID {launcher_pid}",
+                            )
+                    else:
+                        startup_grace = max(
+                            60.0,
+                            float(self.config["command_timeout"]) * 3,
+                        )
+                        if (
+                            not confirmed_absent
+                            or _age_seconds(job.started_at or job.created_at)
+                            <= startup_grace
+                        ):
+                            return job
+                finally:
+                    if owns_launch_connection:
+                        connection.close()
+                        await connection.wait_closed()
+                        connection = None
             if job.status == "STARTING" and not job.launcher_pid:
                 age = _age_seconds(job.started_at or job.submitted_at or job.created_at)
                 startup_grace = max(60.0, self.config["command_timeout"] * 3)
                 if age <= startup_grace:
                     return job
-                await TrainingJob.filter(id=job.id, status="STARTING").update(
+                if job.remote_control_dir:
+                    owns_connection = connection is None
+                    if owns_connection:
+                        connection = await self._connect()
+                    try:
+                        launcher_pid, confirmed_absent = (
+                            await self._resolve_starting_launcher(
+                                connection,
+                                job.job_no,
+                                job.remote_control_dir,
+                            )
+                        )
+                    finally:
+                        if owns_connection:
+                            connection.close()
+                            await connection.wait_closed()
+                    if launcher_pid is not None:
+                        updated = await TrainingJob.filter(
+                            id=job.id,
+                            status="STARTING",
+                            launcher_pid__isnull=True,
+                        ).update(
+                            status="RUNNING",
+                            launcher_pid=launcher_pid,
+                            failure_code=None,
+                            failure_reason=None,
+                            last_reconciled_at=_utc_now(),
+                        )
+                        if updated:
+                            await self._event(
+                                job.id,
+                                "PROCESS_RECOVERED",
+                                f"已从远端启动标记恢复进程 PID {launcher_pid}",
+                            )
+                        return await TrainingJob.get(id=job.id)
+                    if not confirmed_absent:
+                        return job
+                updated = await TrainingJob.filter(id=job.id, status="STARTING").update(
                     status="LOST",
                     assigned_gpu=None,
                     failure_code="EXECUTOR_LOST",
@@ -1483,6 +1901,8 @@ class TrainingExecutorService:
                     finished_at=_utc_now(),
                     last_reconciled_at=_utc_now(),
                 )
+                if updated != 1:
+                    return await TrainingJob.get(id=job.id)
                 await gpu_lease_coordinator.release("TRAINING", job.id)
                 await self._event(job.id, "PROCESS_LOST", "远程训练启动超时")
                 await self.audit(
@@ -1558,7 +1978,10 @@ class TrainingExecutorService:
                             if failure_code is None:
                                 failure_code = "UNKNOWN_FAILURE"
                                 failure_reason = "训练失败，但日志中没有匹配到已知错误类型"
-                        await TrainingJob.filter(id=job.id).update(
+                        updated = await TrainingJob.filter(
+                            id=job.id,
+                            status=job.status,
+                        ).update(
                             status=status,
                             assigned_gpu=None,
                             exit_code=manifest.get("exit_code"),
@@ -1572,6 +1995,10 @@ class TrainingExecutorService:
                             last_reconciled_at=_utc_now(),
                             **runtime_updates,
                         )
+                        if updated != 1:
+                            # 用户停止或其他收敛器可能已经推进了状态。过期的
+                            # 远程观察结果无权覆盖新状态，也不能释放其 GPU 租约。
+                            return await TrainingJob.get(id=job.id)
                         await gpu_lease_coordinator.release("TRAINING", job.id)
                         await self._event(
                             job.id,
@@ -1592,19 +2019,47 @@ class TrainingExecutorService:
                         self._release_job_locks(job.id)
                         return await TrainingJob.get(id=job.id)
 
-                alive = False
-                if job.launcher_pid:
-                    result = await self._run(
+                if self._force_kill_due(job):
+                    await self._signal_remote_processes(
                         connection,
-                        f"kill -0 {int(job.launcher_pid)}",
-                        check=False,
+                        job,
+                        runtime,
+                        "KILL",
                     )
-                    alive = result.exit_status == 0
+                    force_kill_sent_at = _utc_now()
+                    await TrainingJob.filter(id=job.id, status="STOPPING").update(
+                        force_kill_sent_at=force_kill_sent_at,
+                        last_reconciled_at=force_kill_sent_at,
+                    )
+                    await self._event(
+                        job.id,
+                        "STOP_FORCE_KILL_SENT",
+                        "停止宽限期已过，已向远程训练进程发送 SIGKILL",
+                    )
+                    await self.audit(
+                        job.id,
+                        "STOP_FORCE_KILL",
+                        message="停止宽限期已过，已向远程训练进程发送 SIGKILL",
+                        result="WARNING",
+                    )
+
+                alive = await self._remote_process_alive(connection, job, runtime)
                 if not alive and (
                     not manifest or manifest.get("status") not in {"SUCCEEDED", "FAILED"}
                 ):
+                    # runner 可能在第一次读取清单和进程探测之间正常退出。
+                    # 终态文件在进程退出前写入，由下一轮统一收集最终日志和产物。
+                    final_manifest = _load_json_object(await self._read_text(
+                        sftp,
+                        posixpath.join(job.remote_run_dir or "", "manifest.json"),
+                    ))
+                    if final_manifest and final_manifest.get("status") in {"SUCCEEDED", "FAILED"}:
+                        return job
                     lost_status = "STOPPED" if job.status == "STOPPING" else "LOST"
-                    await TrainingJob.filter(id=job.id).update(
+                    updated = await TrainingJob.filter(
+                        id=job.id,
+                        status=job.status,
+                    ).update(
                         status=lost_status,
                         assigned_gpu=None,
                         failure_code=(
@@ -1619,6 +2074,8 @@ class TrainingExecutorService:
                         last_reconciled_at=_utc_now(),
                         **runtime_updates,
                     )
+                    if updated != 1:
+                        return await TrainingJob.get(id=job.id)
                     await gpu_lease_coordinator.release("TRAINING", job.id)
                     await self._event(job.id, "PROCESS_LOST", "远程训练进程不可追踪")
                     await self.audit(
@@ -1629,12 +2086,16 @@ class TrainingExecutorService:
                     )
                     self._release_job_locks(job.id)
                 else:
-                    await TrainingJob.filter(id=job.id).update(
-                        status="RUNNING" if job.status != "STOPPING" else "STOPPING",
+                    updated = await TrainingJob.filter(
+                        id=job.id,
+                        status=job.status,
+                    ).update(
                         last_reconciled_at=_utc_now(),
                         reconcile_failures=0,
                         **runtime_updates,
                     )
+                    if updated != 1:
+                        return await TrainingJob.get(id=job.id)
             finally:
                 if owns_connection:
                     connection.close()
@@ -1652,12 +2113,30 @@ class TrainingExecutorService:
             raise TrainingExecutorError("训练任务不存在")
         if job.status in TERMINAL_STATUSES:
             return job
-        await TrainingJob.filter(id=job.id).update(
-            status="STOPPING",
-            failure_code=failure_code,
-            failure_reason=failure_reason,
-        )
-        await self._event(job.id, "STOP_REQUESTED", "已请求停止远程训练")
+        if job.status == "QUEUED":
+            raise TrainingExecutorError("排队任务只能取消，不能执行远程停止")
+        if job.status not in REMOTE_ACTIVE_STATUSES:
+            raise TrainingExecutorError("当前任务状态不能停止")
+        first_request = job.status != "STOPPING" or job.stop_requested_at is None
+        updates: dict[str, Any] = {"status": "STOPPING"}
+        if first_request:
+            updates.update({
+                "failure_code": failure_code,
+                "failure_reason": failure_reason,
+                "stop_requested_at": _utc_now(),
+                "force_kill_sent_at": None,
+            })
+        updated = await TrainingJob.filter(
+            id=job.id,
+            status__in=REMOTE_ACTIVE_STATUSES,
+        ).update(**updates)
+        if updated != 1:
+            # 查询之后任务可能被监控并发收敛为终态；停止请求不得把终态
+            # 重新改回 STOPPING，也不应再连接远端发送信号。
+            return await TrainingJob.get(id=job.id)
+        if first_request:
+            await self._event(job.id, "STOP_REQUESTED", "已请求停止远程训练")
+        job = await TrainingJob.get(id=job.id)
         connection = await self._connect()
         try:
             sftp = await connection.start_sftp_client()
@@ -1665,37 +2144,106 @@ class TrainingExecutorService:
                 sftp,
                 posixpath.join(job.remote_run_dir or "", "runtime.json"),
             )) or {}
-            process_pgid = runtime.get("process_pgid") or job.process_pgid
-            worker_pid = runtime.get("worker_pid") or job.worker_pid or job.launcher_pid
-            if process_pgid and int(process_pgid) > 1:
-                await self._run(
-                    connection,
-                    f"kill -TERM -- -{int(process_pgid)}",
-                    check=False,
-                )
-            if worker_pid and int(worker_pid) > 1:
-                await self._run(
-                    connection,
-                    f"kill -TERM {int(worker_pid)}",
-                    check=False,
-                )
+            await self._signal_remote_processes(connection, job, runtime, "TERM")
         finally:
             connection.close()
             await connection.wait_closed()
         return await TrainingJob.get(id=job.id)
 
-    async def _terminate_launcher(self, launcher_pid: int | None) -> None:
-        """终止由 setsid 创建的远程训练进程组。"""
+    async def _resolve_starting_launcher(
+        self,
+        connection,
+        job_no: str,
+        remote_control_dir: str,
+    ) -> tuple[int | None, bool]:
+        """恢复启动结果，返回 ``(pid, confirmed_absent)``。
+
+        ``launch.pid`` 由远端启动 shell 在 fork 后立即原子写入。
+        如果标记尚未写入，再用不会匹配 pgrep 自身的正则查找
+        ``--run-id``。只有 pgrep 明确返回 1 才能证明进程不存在。
+        SSH/SFTP/pgrep 错误会抛出，调用者必须保留 GPU 租约。
+        """
+        sftp = await connection.start_sftp_client()
+        marker = await self._read_text(
+            sftp,
+            posixpath.join(remote_control_dir, "launch.pid"),
+        )
+        if marker:
+            first_line = marker.strip().splitlines()[0]
+            if first_line.isdigit() and int(first_line) > 1:
+                return int(first_line), False
+            raise TrainingExecutorError("远程启动 PID 标记损坏")
+
+        normalized_job_no = str(job_no).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", normalized_job_no):
+            raise TrainingExecutorError("任务编号无法用于远程进程恢复")
+        # [a]bc 能匹配 abc，但不匹配 pgrep 自身命令行中的
+        # 字面量 [a]bc，避免把 pgrep 误认为 runner。
+        job_pattern = f"[{normalized_job_no[0]}]{normalized_job_no[1:]}"
+        result = await self._run(
+            connection,
+            "/usr/bin/pgrep -o -f -- "
+            + shlex.quote(f"--run-id {job_pattern}"),
+            check=False,
+        )
+        if result.exit_status == 1:
+            return None, True
+        if result.exit_status != 0:
+            raise TrainingExecutorError("无法确认远程启动进程是否存在")
+        output = str(result.stdout or "").strip().splitlines()
+        if not output or not output[0].isdigit() or int(output[0]) <= 1:
+            raise TrainingExecutorError("远程进程查找返回了无效 PID")
+        return int(output[0]), False
+
+    async def _terminate_launcher(
+        self,
+        launcher_pid: int | None,
+        job_no: str,
+    ) -> bool:
+        """终止远程进程组并确认它已消失。
+
+        返回 True 才表示可以安全释放 GPU 租约。
+        """
         pid = int(launcher_pid or 0)
         if pid <= 1:
-            return
+            return False
         connection = await self._connect()
         try:
-            await self._run(
+            await self._signal_verified_process(
                 connection,
-                f"kill -TERM -- -{pid}; kill -TERM {pid}",
-                check=False,
+                pid,
+                job_no,
+                "TERM",
+                process_group=True,
             )
+            for _ in range(5):
+                alive = await self._verified_process_alive(
+                    connection,
+                    pid,
+                    job_no,
+                    process_group=True,
+                )
+                if not alive:
+                    return True
+                await asyncio.sleep(0.2)
+            await self._signal_verified_process(
+                connection,
+                pid,
+                job_no,
+                "KILL",
+                process_group=True,
+            )
+            for _ in range(5):
+                alive = await self._verified_process_alive(
+                    connection,
+                    pid,
+                    job_no,
+                    process_group=True,
+                )
+                if not alive:
+                    return True
+                await asyncio.sleep(0.2)
+            return False
         finally:
             connection.close()
             await connection.wait_closed()
@@ -1709,7 +2257,10 @@ class TrainingExecutorService:
     ) -> None:
         failures = int(job.reconcile_failures or 0) + 1
         updates: dict[str, Any] = {"reconcile_failures": failures}
-        await TrainingJob.filter(id=job.id).update(**updates)
+        await TrainingJob.filter(
+            id=job.id,
+            status__in=ACTIVE_STATUSES,
+        ).update(**updates)
         if failures == 3:
             await self._event(
                 job.id,
@@ -1799,6 +2350,7 @@ class TrainingExecutorService:
     async def _monitor(self) -> None:
         while not self._stop_event.is_set():
             try:
+                await self.recover_pending_cleanups()
                 await self.recover_active_jobs()
                 await self.dispatch_queued_jobs()
             except asyncio.CancelledError:
@@ -1818,6 +2370,7 @@ class TrainingExecutorService:
         if self._monitor_task is None or self._monitor_task.done():
             self._stop_event.clear()
             await gpu_lease_coordinator.reconcile()
+            await self.recover_pending_cleanups()
             await self.recover_active_jobs()
             await self.dispatch_queued_jobs()
             self._monitor_task = asyncio.create_task(

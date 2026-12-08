@@ -1,10 +1,10 @@
-# 工业异常检测科研平台（anomaly_detection_system）
+# 工业视觉异常检测管理系统（anomaly_detection_system）
 
-> 一站式工业异常检测科研平台：在浏览器中完成算法浏览、数据集管理、GPU 服务器训练与推理调度、实验结果可视化，并内置基于 RAG 的智能问答助手。
+> 工业视觉异常检测管理系统：在浏览器中完成算法浏览、数据集管理、GPU 服务器训练与推理调度、实验结果可视化，并内置基于 RAG 的智能问答助手。
 
-## 为什么需要这个平台
+## 为什么需要这个系统
 
-工业异常检测算法的研究通常散落在多台 GPU 服务器上：研究者通过 SSH 手动改配置、敲命令、盯终端日志，再用 scp 拷回结果，实验记录靠笔记，复现靠记忆。本平台把这条链路搬进 Web：
+工业异常检测算法的研究通常散落在多台 GPU 服务器上：研究者通过 SSH 手动改配置、敲命令、盯终端日志，再用 scp 拷回结果，实验记录靠笔记，复现靠记忆。本系统把这条链路搬进 Web：
 
 - **训练/推理不在本机执行**——后端通过 SSH/SFTP 调度远程 GPU 服务器，本地无需 GPU；
 - **实验过程可追溯**——任务状态、日志游标、指标与产物统一登记，远程 run 目录是文件事实源；
@@ -43,7 +43,7 @@
                                └─────────────────────────────┘
 ```
 
-三条关键设计约定（详见 [docs/](docs/)）：
+四条关键设计约定（详见 [docs/](docs/)）：
 
 1. **训练/推理代理执行**：后端 `TrainingExecutorService` / `InferenceExecutorService` 以独立的低权限 SSH 账号连接 GPU 服务器，SFTP 写入 `config.json` 后用 `nohup` 启动 runner 脚本（`scripts/phase0_pbas_runner.py` 训练、`scripts/phase0_pbas_inference_runner.py` 推理），任务终态以远程 `manifest.json` 为事实源，而非进程退出码。
 2. **算法适配器模式**：通用生命周期（排队、GPU 租约、日志、清理）与算法差异（参数、指标、产物）分离；新算法只需在 `fastapi-app/services/algorithm_adapters/` 实现插件契约。
@@ -54,7 +54,7 @@
 
 | 组件 | 要求 |
 |------|------|
-| Python | 3.11+（开发实测 3.13；Vercel 部署配置锁定 3.12） |
+| Python | 3.12+（开发实测 3.13） |
 | Node.js | 18+（含 npm，用于构建 Vue 前端） |
 | MySQL | 5.7+ / 8.0，字符集 utf8mb4 |
 | DashScope API Key | 可选；智能助手与 RAG 入库必需 |
@@ -94,17 +94,46 @@ pip install -r requirements.txt
 cd vue && npm install && cd ..
 ```
 
-### 4. 初始化数据库
+### 4. 初始化数据库结构
+
+数据库结构由版本化迁移管理（`fastapi-app/migrations/`，编号 SQL）。全新数据库两步完成：
+
+```bash
+# ① 导入基础结构基线（29 张表，不含任何数据）
+#    用任意 MySQL 客户端导入根目录的 ad_system.sql，例如：
+mysql -u root -p ad_system < ad_system.sql
+
+# ② 为基线建立带校验和的迁移版本历史
+cd fastapi-app
+python3 manage_migrations.py baseline --version latest
+```
+
+之后代码升级带来新迁移时，启动新版后端前执行：
+
+```bash
+cd fastapi-app && python3 manage_migrations.py apply
+```
+
+> 兼容入口 `init_db.py` 与 `manage_migrations.py apply` 等价（不再按 ORM 静默补表）。部分迁移的文件头注释包含存量数据预检要求——例如 `011_user_username_unique.sql` 加唯一索引前需先确认无重复用户名，请先读注释再执行。自主注册开关依赖 `019_registration_policy.sql` 创建的表；后端启动时会校验迁移版本，落后即拒绝启动。
+
+### 5. 创建首个管理员账号
+
+基线不含任何账号数据（自助注册默认关闭且只能创建普通用户），首个管理员需一次性手工创建：
 
 ```bash
 cd fastapi-app
-python3 init_db.py               # 按 Tortoise ORM 模型建表
-cd ..
+# 用系统的 bcrypt 实现生成密码哈希
+python3 -c "from common.auth import hash_password; print(hash_password('你的初始密码'))"
 ```
 
-需要演示数据（默认管理员账号、PBAS 与 MVTec AD 登记信息）时，改为导入根目录的 `ad_system.sql`。增量结构变更见 `fastapi-app/migrations/`（编号 SQL，按序执行；部分迁移的文件头注释包含存量数据预检要求——例如 `011_user_username_unique.sql` 加唯一索引前需先确认无重复用户名，请先读注释再执行）。
+```sql
+INSERT INTO admin (username, password, name, role)
+VALUES ('admin', '<上一步输出的哈希>', '系统管理员', '管理员');
+```
 
-### 5. 启动
+之后可在系统的“用户管理”页面维护其余管理员与用户账号。
+
+### 6. 启动
 
 **方式一：一键脚本（推荐）**
 
@@ -116,7 +145,7 @@ cd ..
 **方式二：手动启动（两个终端）**
 
 ```bash
-# 终端 1：后端（默认 http://127.0.0.1:9090）
+# 终端 1：后端（默认 http://127.0.0.1:9090，交互式 API 文档在 /api/docs）
 cd fastapi-app && python3 -m uvicorn main:app --host 127.0.0.1 --port 9090
 
 # 终端 2：前端（默认 http://127.0.0.1:5173）
@@ -125,26 +154,25 @@ cd vue && VITE_BASE_URL=http://127.0.0.1:9090 npm run dev
 
 > `VITE_BASE_URL` 是前端请求后端的地址；一键脚本会自动注入。若前端端口与 `.env` 中 `CORS_ALLOWED_ORIGINS` 不一致，请同步修改。
 
-### 6. 登录使用
+### 7. 登录使用
 
-打开 `http://127.0.0.1:5173`：
+打开 `http://127.0.0.1:5173`，用第 5 步创建的管理员账号（登录时选择“管理员”角色）登录。
 
-- 普通用户在登录页自助**注册**；
-- 导入了 `ad_system.sql` 的环境可用默认管理员 `admin / admin` 登录（首次登录后密码自动升级为 bcrypt 哈希，请尽快修改）。
+- 自助注册默认关闭。管理员可在“用户管理 → 用户信息”页面开启或关闭；开启后普通用户在登录页自助**注册**。未在页面保存过设置时，使用 `.env` 中的 `SELF_REGISTRATION_ENABLED` 作为初始值；保存后以数据库设置为准。
 
 ### 首个 API 调用（可选验证）
 
 统一响应格式为 `{"code": "200", "msg": "请求成功", "data": ...}`，认证走 Cookie：
 
 ```bash
-# 登录并保存 Cookie
-curl -s -c cookies.txt -X POST http://127.0.0.1:9090/login \
+# 登录并保存 Cookie（注意：所有接口都挂在 /api 前缀下）
+curl -s -c cookies.txt -X POST http://127.0.0.1:9090/api/login \
   -H "Content-Type: application/json" \
-  -d '{"username": "admin", "password": "admin", "role": "管理员"}'
+  -d '{"username": "admin", "password": "你的密码", "role": "管理员"}'
 # => {"code":"200","msg":"请求成功","data":{"user":{...},"csrfToken":"..."}}
 
 # 携带 Cookie 校验会话
-curl -s -b cookies.txt http://127.0.0.1:9090/verify
+curl -s -b cookies.txt http://127.0.0.1:9090/api/verify
 ```
 
 写操作（POST/PUT/PATCH/DELETE）需要额外携带响应中返回的 `csrfToken`（请求头 `X-CSRF-Token`）。
@@ -154,22 +182,22 @@ curl -s -b cookies.txt http://127.0.0.1:9090/verify
 ```
 anomaly_detection_system/
 ├── 异常检测系统.command/.bat   # 一键启动脚本（macOS/Linux、Windows）
-├── app.py                     # Vercel 部署入口
 ├── requirements.txt           # 后端依赖（精确锁定版本）
-├── pyproject.toml             # 项目元数据与 Vercel 配置
-├── ad_system.sql              # 含演示数据的数据库导出
+├── pyproject.toml             # 项目元数据（Python >= 3.12）
+├── ad_system.sql              # 数据库基础结构基线（29 张表，不含数据）
 ├── .env.example               # 全部配置项模板
 ├── fastapi-app/               # FastAPI 后端
 │   ├── main.py                # 应用入口（启动训练/推理监视器）
 │   ├── settings.py            # 配置加载与校验（读 .env）
-│   ├── init_db.py             # 建表脚本
+│   ├── init_db.py             # 兼容入口（= manage_migrations.py apply）
+│   ├── manage_migrations.py   # 版本化迁移管理（status/check/apply/baseline）
 │   ├── models.py              # Tortoise ORM 模型
 │   ├── migrations/            # 增量结构变更 SQL
 │   ├── api/                   # 路由模块（登录/注册在 __init__.py 顶层；
 │   │                          #   user/admin/admin_chat/dataset/algorithm/
 │   │                          #   training/training_internal/inference/
 │   │                          #   experiment_results/knowledge/chat/server/
-│   │                          #   notice/files；auth_schemas 为登录请求模型）
+│   │                          #   notice/files）
 │   ├── services/              # 业务服务
 │   │   ├── training_executor_service.py    # 训练调度与监视
 │   │   ├── inference_executor_service.py   # 推理调度与监视
@@ -178,19 +206,20 @@ anomaly_detection_system/
 │   │   └── ...                # GPU 监控、日志解析、实验结果、LLM 会话
 │   └── chroma_db/             # Chroma 向量库（本地嵌入式）
 ├── vue/                       # Vue 3 前端
-│   └── src/
-│       ├── views/manager/     # 页面（训练任务、推理任务、实验结果、
-│       │                      #   知识库、智能助手、服务器监控等）
-│       ├── router/            # 路由与守卫
-│       └── utils/             # axios 封装（自动刷新会话/CSRF）、鉴权
+│   ├── src/views/manager/     # 页面（训练任务、推理任务、实验结果、
+│   │                          #   知识库、智能助手、服务器监控等）
+│   ├── src/router/            # 路由与守卫
+│   ├── src/utils/             # axios 封装（自动刷新会话/CSRF）、鉴权
+│   └── tests/                 # 前端单元测试（node --test）
 ├── scripts/                   # 部署在 GPU 服务器上的 runner 与运维脚本
 │   ├── phase0_pbas_runner.py            # PBAS 训练执行器
 │   ├── phase0_pbas_inference_runner.py  # PBAS 推理评估执行器
 │   └── evaluate_rag*.py                 # RAG 检索评测
-├── deploy/                    # Qdrant 向量库迁移的 staging 部署配置（进行中）
+├── deploy/                    # 生产部署配置（systemd 服务 + nginx 反向代理）
 ├── config/                    # 训练配置、RAG 评测集与 ClamAV 病毒库配置
 ├── docs/                      # 架构与阶段验收文档
-└── tests/                     # unittest 风格测试，pytest 可直接运行（适配器/RAG P0–P6/执行器）
+└── tests/                     # 后端测试（unittest 风格，pytest 可直接运行：
+                               #   适配器/RAG P0–P6/执行器/API 安全等）
 ```
 
 ## 文档指引
@@ -223,8 +252,11 @@ anomaly_detection_system/
 ## 开发与测试
 
 ```bash
-# 运行测试（覆盖算法适配器、RAG P0–P6、训练/推理执行器、API 安全等）
+# 后端测试（覆盖算法适配器、RAG P0–P6、训练/推理执行器、API 安全等）
 python3 -m pytest tests/
+
+# 前端测试
+cd vue && npm test
 ```
 
 全部测试不依赖外部环境：数据库用 SQLite 内存模式，远程 SSH/SFTP 行为以模拟对象替代；完成快速开始第 2 步生成 `.env` 后即可直接运行。
@@ -240,11 +272,11 @@ ruff check fastapi-app scripts tests
 
 1. 从 `main` 拉取新分支（如 `feat/xxx`、`fix/xxx`）；
 2. 改动涉及以下内容时，请同步更新对应文档并保持同一提交：
-   - 数据库结构 → 新增 `fastapi-app/migrations/` 编号 SQL；
+   - 数据库结构 → 新增 `fastapi-app/migrations/` 编号 SQL，并按需更新 `ad_system.sql` 基线；
    - 训练/推理链路 → 更新 `docs/` 对应阶段文档；
    - RAG 流水线 → 更新 `fastapi-app/services/rag/` 内阶段文档；
    - 新增配置项 → 更新 `.env.example` 并加注释；
-3. 保证 `pytest tests/` 通过；新功能请附带测试（参考 `tests/` 现有命名）；
+3. 保证 `pytest tests/` 与 `cd vue && npm test` 通过；新功能请附带测试（参考 `tests/` 现有命名）；
 4. 提交信息用简洁中文描述变更目的（参考 `git log` 风格）；
 5. 发起 Pull Request 到 `main`，等待评审合并。
 

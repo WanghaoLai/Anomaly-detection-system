@@ -107,6 +107,26 @@ class TrainingExecutorBatchWritesTests(unittest.IsolatedAsyncioTestCase):
         await self.job.refresh_from_db()
         self.assertEqual(self.job.log_offset, 200)
 
+    async def test_concurrent_metric_upsert_cannot_create_duplicates(self):
+        await asyncio.gather(*[
+            self.service._upsert_metrics(
+                self.job.id,
+                {("eval/image_auroc", None): 0.91},
+            )
+            for _ in range(4)
+        ])
+
+        rows = await TrainingMetric.filter(
+            job_id=self.job.id,
+            metric_name="eval/image_auroc",
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].metric_value, 0.91)
+        self.assertEqual(
+            rows[0].metric_key,
+            self.service._metric_key("eval/image_auroc", None, None),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

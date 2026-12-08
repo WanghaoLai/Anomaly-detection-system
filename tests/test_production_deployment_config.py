@@ -44,6 +44,7 @@ class ProductionDeploymentConfigTests(unittest.TestCase):
             self.assertFalse(values[name], name)
         self.assertEqual(values["JWT_COOKIE_SECURE"], "true")
         self.assertEqual(values["DB_SCHEMA_CHECK_ENABLED"], "true")
+        self.assertEqual(values["SELF_REGISTRATION_ENABLED"], "false")
         self.assertEqual(values["AI_VECTOR_STORE_PROVIDER"], "qdrant")
         self.assertEqual(values["AI_QDRANT_MODE"], "server")
         self.assertEqual(
@@ -69,6 +70,16 @@ class ProductionDeploymentConfigTests(unittest.TestCase):
         self.assertIn("--workers 1", service)
         self.assertIn("--forwarded-allow-ips=127.0.0.1", service)
         self.assertIn("StateDirectory=anomaly-detection-system", service)
+
+    def test_deployment_metadata_only_declares_the_supported_runtime(self):
+        metadata = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+
+        self.assertNotIn("[tool.vercel]", metadata)
+        self.assertFalse((PROJECT_ROOT / "app.py").exists())
+        self.assertTrue((PROJECT_ROOT / "deploy" / "nginx.conf").is_file())
+        self.assertTrue(
+            (PROJECT_ROOT / "deploy" / "anomaly-detection-system.service").is_file()
+        )
 
 
 if __name__ == "__main__":

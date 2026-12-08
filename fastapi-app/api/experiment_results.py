@@ -36,7 +36,7 @@ async def runs(
     source_type: str = Query("", alias="sourceType"),
     algorithm_id: int | None = Query(None, alias="algorithmId", gt=0),
     dataset_id: int | None = Query(None, alias="datasetId", gt=0),
-    page_num: int = Query(1, alias="pageNum", ge=1),
+    page_num: int = Query(1, alias="pageNum", ge=1, le=200),
     page_size: int = Query(12, alias="pageSize", ge=1, le=50),
     current_user: dict = Depends(get_current_user),
 ):

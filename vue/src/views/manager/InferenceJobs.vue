@@ -30,7 +30,7 @@
             <div v-if="selectedModel" class="model-summary">
               <div class="summary-item">
                 <span>限定服务器</span>
-                <strong>{{ selectedModel.serverName }}（{{ selectedModel.serverHost }}）</strong>
+                <strong>{{ selectedModel.serverName }}</strong>
               </div>
               <div class="summary-item">
                 <span>当前算法</span>
@@ -83,7 +83,7 @@
           <el-table-column prop="algorithmName" label="算法" min-width="160" show-overflow-tooltip />
           <el-table-column prop="datasetName" label="数据集" min-width="120" show-overflow-tooltip />
           <el-table-column label="GPU 服务器" min-width="160" show-overflow-tooltip>
-            <template #default="{ row }">{{ row.serverName || row.serverId }} · {{ row.serverHost }}</template>
+            <template #default="{ row }">{{ row.serverName || row.serverId }}</template>
           </el-table-column>
           <el-table-column label="评估类别" min-width="180">
             <template #default="{ row }">{{ row.config?.parameters?.classes?.join(', ') || '全部类别' }}</template>
@@ -99,9 +99,11 @@
           <el-table-column label="提交时间" min-width="160">
             <template #default="{ row }">{{ dateTime(row.submittedAt) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="160" align="center" fixed="right">
+          <el-table-column label="操作" width="210" align="center" fixed="right">
             <template #default="{ row }">
               <el-button link type="primary" @click="showDetail(row)">详情</el-button>
+              <el-button v-if="row.status === 'QUEUED'" link type="warning" @click="cancelJob(row)">取消</el-button>
+              <el-button v-else-if="['STARTING', 'RUNNING', 'STOPPING'].includes(row.status)" link type="danger" @click="stopJob(row)">停止</el-button>
               <el-button v-if="row.status === 'SUCCEEDED'" link type="success" @click="openResults">实验结果</el-button>
             </template>
           </el-table-column>
@@ -131,7 +133,7 @@
       <el-descriptions v-if="state.detail" :column="2" border>
         <el-descriptions-item label="算法">{{ state.detail.algorithmName || '--' }}</el-descriptions-item>
         <el-descriptions-item label="数据集">{{ state.detail.datasetName || '--' }}</el-descriptions-item>
-        <el-descriptions-item label="GPU 服务器">{{ state.detail.serverName || state.detail.serverId }} · {{ state.detail.serverHost }}</el-descriptions-item>
+        <el-descriptions-item label="GPU 服务器">{{ state.detail.serverName || state.detail.serverId }}</el-descriptions-item>
         <el-descriptions-item label="状态">
           <el-tag :type="statusType(state.detail.status)" effect="light" round>{{ statusLabel(state.detail.status) }}</el-tag>
         </el-descriptions-item>
@@ -159,7 +161,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive } from 'vue'
 import { DataAnalysis, Picture, Promotion, Refresh, Tickets } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '@/utils/request'
 import router from '@/router'
 
@@ -180,8 +182,8 @@ const duration = (startedAt, finishedAt) => {
   const minutes = Math.floor(seconds / 60)
   return `${minutes} 分 ${seconds % 60} 秒`
 }
-const statusLabel = value => ({ QUEUED: '排队中', STARTING: '启动中', RUNNING: '推理中', SUCCEEDED: '成功', FAILED: '失败', STOPPED: '已停止', LOST: '失联' }[value] || value)
-const statusType = value => ({ SUCCEEDED: 'success', FAILED: 'danger', LOST: 'danger', RUNNING: 'primary', STARTING: 'warning', QUEUED: 'info' }[value] || 'info')
+const statusLabel = value => ({ QUEUED: '排队中', STARTING: '启动中', RUNNING: '推理中', STOPPING: '停止中', SUCCEEDED: '成功', FAILED: '失败', STOPPED: '已停止', LOST: '失联' }[value] || value)
+const statusType = value => ({ SUCCEEDED: 'success', FAILED: 'danger', LOST: 'danger', RUNNING: 'primary', STARTING: 'warning', STOPPING: 'warning', QUEUED: 'info' }[value] || 'info')
 const modelChanged = () => {
   form.classes = []
   form.requestedGpu = null
@@ -217,6 +219,18 @@ const showDetail = async row => {
   const res = await request.get(`/inference/jobs/${row.id}`)
   state.detail = res.data
   state.detailVisible = true
+  await loadJobs()
+}
+const cancelJob = async row => {
+  await ElMessageBox.confirm('确定取消这个排队中的推理任务吗？', '取消推理', { type: 'warning' })
+  await request.post(`/inference/jobs/${row.id}/cancel`)
+  ElMessage.success('推理任务已取消')
+  await loadJobs()
+}
+const stopJob = async row => {
+  await ElMessageBox.confirm('确定停止这个推理任务吗？远程进程将先收到安全停止信号。', '停止推理', { type: 'warning' })
+  await request.post(`/inference/jobs/${row.id}/stop`)
+  ElMessage.success('已请求停止推理任务')
   await loadJobs()
 }
 

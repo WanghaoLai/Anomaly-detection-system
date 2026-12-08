@@ -224,18 +224,54 @@ class RagP6RetrievalTests(unittest.TestCase):
         self.assertTrue(stats["fallback"])
         self.assertEqual(stats["fallback_reason"], "RuntimeError")
 
+    def test_cross_encoder_close_releases_executor_and_rejects_new_work(self):
+        model = Mock()
+        model.predict.return_value = [0.8]
+        reranker = CrossEncoderReranker(
+            model_name="local-test",
+            enabled=True,
+            timeout_seconds=1,
+            model=model,
+        )
+
+        asyncio.run(reranker.rerank(
+            "query", [{"node_id": "a", "content": "A"}], top_k=1
+        ))
+        executor = reranker._executor
+        with patch.object(executor, "shutdown") as shutdown:
+            reranker.close()
+        shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+        self.assertIsNone(reranker._executor)
+
+        results, stats = asyncio.run(reranker.rerank(
+            "query", [{"node_id": "a", "content": "A"}], top_k=1
+        ))
+        self.assertEqual(results[0]["node_id"], "a")
+        self.assertEqual(stats["fallback_reason"], "reranker_closed")
+        self.assertEqual(model.predict.call_count, 1)
+
     def test_online_path_uses_authorized_overfetch(self):
         knowledge = Mock()
         knowledge.supports_authorized_retrieval = True
         knowledge.allowed_document_ids.return_value = {"allowed"}
-        knowledge.asearch = AsyncMock(return_value=[{
-            "node_id": "n1",
-            "doc_id": "allowed",
-            "content": "GPU 使用 nvidia-smi 查看。",
-            "score": 0.9,
-            "allowed_roles": "管理员,用户",
-            "visibility": "internal",
-        }])
+        knowledge.asearch = AsyncMock(return_value=[
+            {
+                "node_id": "n-missing-acl",
+                "doc_id": "missing-acl",
+                "content": "不应进入上下文。",
+                "score": 1.0,
+                "allowed_roles": "管理员,用户",
+                "visibility": "internal",
+            },
+            {
+                "node_id": "n1",
+                "doc_id": "allowed",
+                "content": "GPU 使用 nvidia-smi 查看。",
+                "score": 0.9,
+                "allowed_roles": "管理员,用户",
+                "visibility": "internal",
+            },
+        ])
         knowledge.alexical_search = AsyncMock(return_value=[])
         knowledge.current_release_id.return_value = "release-1"
         knowledge.embedding_provider = "dashscope"
@@ -250,6 +286,7 @@ class RagP6RetrievalTests(unittest.TestCase):
         ))
 
         self.assertTrue(packed.entries)
+        self.assertEqual([entry.node_id for entry in packed.entries], ["n1"])
         self.assertEqual(knowledge.asearch.call_args.kwargs["top_k"], 50)
         self.assertEqual(
             knowledge.asearch.call_args.kwargs["allowed_doc_ids"], {"allowed"}

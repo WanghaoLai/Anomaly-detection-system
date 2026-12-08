@@ -5,7 +5,7 @@ from typing import Literal
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from tortoise.exceptions import IntegrityError
 
 from common.auth import (
@@ -22,6 +22,8 @@ from common.auth import (
 )
 from common.exception_handler import CustomException
 from common.login_rate_limiter import login_rate_limiter
+from common.registration_rate_limiter import registration_rate_limiter
+from common.registration_policy import is_registration_enabled
 from common.result import Result
 from models import Admin, AuthSession, User
 from settings import (
@@ -36,12 +38,15 @@ class Account(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int = None
-    username: str = None
+    # 上限与 user 表 varchar(255) 列宽对齐：超长输入在 422 入口层
+    # 拒绝，而不是穿透到 INSERT 时冒泡为 500。密码不在此限制，
+    # 由 validate_password_policy 以字节口径给出更具体的提示。
+    username: str = Field(default=None, max_length=255)
     password: str = None
     newPassword: str = None
     role: str = None
-    name: str = None
-    avatar: str = None
+    name: str = Field(default=None, max_length=255)
+    avatar: str = Field(default=None, max_length=255)
 
 
 class PasswordUpdateRequest(BaseModel):
@@ -107,7 +112,15 @@ async def login(
     if needs_upgrade:
         hashed = hash_password(account.password)
         model = Admin if account.role == "管理员" else User
-        await model.filter(id=user.id).update(password=hashed)
+        # 遗留明文升级只能替换刚刚验证过的值。并发密码重置会改变密码和
+        # token_version；此时拒绝本次登录，不能把旧密码重新写回数据库。
+        updated = await model.filter(
+            id=user.id,
+            password=user.password,
+            token_version=user.token_version,
+        ).update(password=hashed)
+        if updated != 1:
+            raise HTTPException(status_code=401, detail="账号状态已变更，请重新登录")
         user.password = hashed
 
     await login_rate_limiter.record_success(
@@ -158,8 +171,21 @@ async def refresh_session(request: Request, response: Response):
         id=session.id,
         refresh_jti=session.refresh_jti,
         revoked_at__isnull=True,
-    ).update(refresh_jti=new_refresh_jti)
+    ).update(
+        refresh_jti=new_refresh_jti,
+        # Refresh JWT 与 Cookie 都从本次刷新重新计算完整有效期；数据库
+        # 会话必须在同一个 CAS 中同步延长，避免客户端持有有效令牌却被
+        # 旧的登录时刻绝对过期时间拒绝。
+        expires_at=datetime.now(timezone.utc)
+        + timedelta(days=JWT_REFRESH_EXPIRE_DAYS),
+    )
     if updated != 1:
+        # 两个相同 Refresh Token 并发通过前置校验时，只有一个 CAS 能成功。
+        # 另一个失败即构成复用信号，必须撤销整个 sid，而非只返回 401。
+        await AuthSession.filter(
+            id=session.id,
+            revoked_at__isnull=True,
+        ).update(revoked_at=datetime.now(timezone.utc))
         raise HTTPException(status_code=401, detail="刷新会话已被使用或撤销")
 
     csrf_token = request.cookies.get(CSRF_COOKIE_NAME) or new_csrf_token()
@@ -198,9 +224,19 @@ async def logout(request: Request, response: Response):
     return Result.success()
 
 
+@api_router.get("/registration-policy")
+async def registration_policy():
+    return Result.success({"enabled": await is_registration_enabled()})
+
+
 # 注册
 @api_router.post("/register")
-async def register(account: Account):
+async def register(account: Account, request: Request = None):
+    if not await is_registration_enabled():
+        raise HTTPException(status_code=403, detail="系统未开放自主注册，请联系管理员创建账号")
+    client_ip = request.client.host if request and request.client else "unknown"
+    if request is not None:
+        await registration_rate_limiter.consume(client_ip)
     if (
         not account.username
         or not account.username.strip()

@@ -16,7 +16,7 @@
 
 ## 安全边界
 
-`scripts/phase0_pbas_runner.py` 只接受 PBAS、MVTec AD、官方 15 个类别和 1–10 epochs。它使用固定参数列表直接调用 Conda 环境中的 Python，不执行配置中的 Shell 命令，不使用 `conda activate`，也不覆盖已有运行目录。
+阶段 0 当时验证了 PBAS、MVTec AD 和 1–10 轮训练。当前 runner 支持 MVTec AD、VisA、MPDD、BTAD 和 Milk_box_phone，训练轮数为 1–1000，评估间隔为 1–100 且不超过训练轮数。runner 使用固定参数列表直接调用 Conda 环境中的 Python，并为每次运行保存独立目录。
 
 物理 GPU 通过 `CUDA_VISIBLE_DEVICES` 隔离，PBAS 进程内固定使用 `cuda:0`。算法源码中写死的相对 `results/` 会落入本次任务的独立 `work/` 目录，不会覆盖 PBAS 源码目录里的历史结果。
 

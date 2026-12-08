@@ -5,11 +5,11 @@ from tortoise import fields
 class Admin(Model):
     id = fields.IntField(primary_key=True, null=False)
     # 与 DB 中既有的 UNIQUE KEY username 对齐；ORM 侧同样声明为唯一。
-    username = fields.CharField(max_length=255, null=True, unique=True)
-    password = fields.CharField(max_length=255, null=True)
+    username = fields.CharField(max_length=255, null=False, unique=True)
+    password = fields.CharField(max_length=255, null=False)
     name = fields.CharField(max_length=255, null=True)
     avatar = fields.CharField(max_length=255, null=True)
-    role = fields.CharField(max_length=255, null=True)
+    role = fields.CharField(max_length=255, null=False)
     token_version = fields.IntField(default=0, null=False)
 
     class Meta:
@@ -20,15 +20,27 @@ class Admin(Model):
 class User(Model):
     id = fields.IntField(primary_key=True, null=False)
     # 唯一索引是并发注册的最终裁决；应用层"先查后建"只是友好预检。
-    username = fields.CharField(max_length=255, null=True, unique=True)
-    password = fields.CharField(max_length=255, null=True)
+    username = fields.CharField(max_length=255, null=False, unique=True)
+    password = fields.CharField(max_length=255, null=False)
     name = fields.CharField(max_length=255, null=True)
     avatar = fields.CharField(max_length=255, null=True)
-    role = fields.CharField(max_length=255, null=True)
+    role = fields.CharField(max_length=255, null=False)
     token_version = fields.IntField(default=0, null=False)
 
     class Meta:
         table = 'user'
+
+
+class RegistrationPolicy(Model):
+    """自主注册开关；固定主键 1，供所有后端实例读取。"""
+
+    id = fields.IntField(primary_key=True)
+    enabled = fields.BooleanField()
+    updated_by = fields.IntField(null=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = 'registration_policy'
 
 
 class AuthSession(Model):
@@ -74,6 +86,18 @@ class StoredFile(Model):
         table = 'stored_files'
 
 
+class FileUploadThrottle(Model):
+    """跨进程共享的文件上传窗口，避免多 worker 绕过限频。"""
+
+    key = fields.CharField(max_length=64, primary_key=True)
+    attempts = fields.IntField(default=0)
+    window_started = fields.DatetimeField()
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = 'file_upload_throttle'
+
+
 class Notice(Model):
     id = fields.IntField(primary_key=True, null=False)
     name = fields.CharField(max_length=255, null=True)
@@ -88,6 +112,8 @@ class Conversation(Model):
     id = fields.IntField(primary_key=True, null=False)
     user = fields.ForeignKeyField('models.User', related_name='conversations')
     title = fields.CharField(max_length=255, default='新对话')
+    generation_token = fields.CharField(max_length=36, null=True, db_index=True)
+    generation_started_at = fields.DatetimeField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
 
@@ -112,6 +138,8 @@ class AdminConversation(Model):
     id = fields.IntField(primary_key=True, null=False)
     admin = fields.ForeignKeyField('models.Admin', related_name='conversations')
     title = fields.CharField(max_length=255, default='新对话')
+    generation_token = fields.CharField(max_length=36, null=True, db_index=True)
+    generation_started_at = fields.DatetimeField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
 
@@ -326,6 +354,8 @@ class TrainingJob(Model):
     total_epochs = fields.IntField(null=True)
     log_offset = fields.BigIntField(default=0)
     timeout_seconds = fields.IntField(null=True)
+    stop_requested_at = fields.DatetimeField(null=True, db_index=True)
+    force_kill_sent_at = fields.DatetimeField(null=True)
     cleanup_status = fields.CharField(max_length=20, default='RETAINED', db_index=True)
     cleaned_at = fields.DatetimeField(null=True)
     reconcile_failures = fields.IntField(default=0)
@@ -374,10 +404,14 @@ class TrainingMetric(Model):
     metric_value = fields.FloatField()
     epoch = fields.IntField(null=True)
     step = fields.IntField(null=True)
+    # MySQL UNIQUE 允许多个 NULL，不能直接用 (epoch, step) 保证幂等。
+    # 该摘要把业务主键 (metric_name, epoch, step) 归一为非空值。
+    metric_key = fields.CharField(max_length=64)
     recorded_at = fields.DatetimeField(auto_now_add=True)
 
     class Meta:
         table = 'training_metrics'
+        unique_together = (('job', 'metric_key'),)
         indexes = (('job', 'metric_name'),)
 
 
@@ -489,6 +523,8 @@ class InferenceJob(Model):
     launcher_pid = fields.IntField(null=True)
     exit_code = fields.IntField(null=True)
     failure_reason = fields.CharField(max_length=1000, null=True)
+    stop_requested_at = fields.DatetimeField(null=True, db_index=True)
+    force_kill_sent_at = fields.DatetimeField(null=True)
     submitted_at = fields.DatetimeField(auto_now_add=True)
     started_at = fields.DatetimeField(null=True)
     finished_at = fields.DatetimeField(null=True)
@@ -497,6 +533,27 @@ class InferenceJob(Model):
     class Meta:
         table = 'inference_jobs'
         indexes = (('status', 'assigned_gpu'), ('owner_role', 'owner_id'))
+
+
+class InferenceAudit(Model):
+    """推理控制操作审计，与状态改变一同写入事务。"""
+
+    id = fields.BigIntField(primary_key=True)
+    job = fields.ForeignKeyField(
+        'models.InferenceJob',
+        related_name='audits',
+        source_field='job_id',
+        on_delete=fields.CASCADE,
+    )
+    actor_id = fields.IntField(null=True, db_index=True)
+    actor_role = fields.CharField(max_length=20, default='系统', db_index=True)
+    action = fields.CharField(max_length=40, db_index=True)
+    message = fields.CharField(max_length=1000, null=True)
+    created_at = fields.DatetimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        table = 'inference_audits'
+        indexes = (('job', 'created_at'),)
 
 
 class GpuLease(Model):

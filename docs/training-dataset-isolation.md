@@ -15,6 +15,7 @@
 | VisA | `visa` | `candle` |
 | MPDD | `mpdd` | `bracket_black` |
 | BTAD | `btad` | `01` |
+| Milk_box_phone | `milk` | `milk_box` |
 
 ## 新产物目录
 
@@ -31,21 +32,22 @@ TRAINING_REMOTE_OUTPUT_ROOT/
             └── work/
 ```
 
-PBAS 与四个当前数据集的目录分别为：
+当前 PBAS 数据集的运行目录示例
 
 ```text
 /home/adtrainer/training-runs/algorithm-1-PBAS/dataset-1-MVTec_AD/{job_no}
 /home/adtrainer/training-runs/algorithm-1-PBAS/dataset-3-VisA/{job_no}
 /home/adtrainer/training-runs/algorithm-1-PBAS/dataset-4-MPDD/{job_no}
 /home/adtrainer/training-runs/algorithm-1-PBAS/dataset-5-BTAD/{job_no}
+/home/adtrainer/training-runs/algorithm-1-PBAS/dataset-10-Milk_box_phone/{job_no}
 ```
 
 ## 人工验收步骤
 
 1. 重启 FastAPI，使新的 Runner 路径生效。
 2. 重新构建或启动 Vue 页面，打开“训练任务”并点击“创建训练任务”。
-3. 确认数据集下拉框依次包含 MVTec AD、VisA、MPDD、BTAD。
-4. 逐个切换数据集，确认类别默认值分别为 `screw`、`candle`、`bracket_black`、`01`。
+3. 确认数据集下拉框包含 MVTec AD、VisA、MPDD、BTAD 和 Milk_box_phone。
+4. 逐个切换数据集，确认类别选项包含 `screw`、`candle`、`bracket_black`、`01` 和 `milk_box`。
 5. 每个数据集创建一个 1 epoch 测试任务；同一时间可只运行一个，降低 GPU 干扰。
 6. 确认任务详情中的算法、数据集、日志、指标和产物正确。
 7. 确认 `remoteRunDir` 符合算法/数据集/任务三级目录。

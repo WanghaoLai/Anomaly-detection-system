@@ -21,6 +21,10 @@ class AlgorithmAdapter(ABC):
     protocol_version = "1.0"
     supports_inference = False
 
+    def registration_defaults(self) -> dict[str, Any]:
+        """提供可用于管理员登记的算法默认值。"""
+        return {}
+
     @abstractmethod
     def validate_parameters(self, parameters: dict[str, Any]) -> dict[str, Any]:
         """校验用户参数并返回包含默认值的规范化副本。"""

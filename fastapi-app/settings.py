@@ -11,6 +11,8 @@ load_dotenv(BASE_DIR / ".env")
 
 # Stable public boundary used by both the frontend and the reverse proxy.
 API_PREFIX = "/api"
+# 软件包和 OpenAPI 使用标准语义版本；前端展示为 V1.0。
+APP_VERSION = "1.0.0"
 FILE_UPLOAD_DIR = Path(
     os.getenv("FILE_UPLOAD_DIR") or BASE_DIR / "files"
 ).expanduser().resolve()
@@ -40,6 +42,30 @@ def _env_list(name: str, default: list[str]) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+FILE_UPLOAD_MAX_BYTES = _env_int("FILE_UPLOAD_MAX_BYTES", 10 * 1024 * 1024)
+FILE_UPLOAD_MAX_FILES_PER_OWNER = _env_int("FILE_UPLOAD_MAX_FILES_PER_OWNER", 100)
+FILE_UPLOAD_MAX_TOTAL_BYTES_PER_OWNER = _env_int(
+    "FILE_UPLOAD_MAX_TOTAL_BYTES_PER_OWNER", 100 * 1024 * 1024
+)
+FILE_UPLOAD_RATE_LIMIT_ATTEMPTS = _env_int("FILE_UPLOAD_RATE_LIMIT_ATTEMPTS", 20)
+FILE_UPLOAD_RATE_LIMIT_WINDOW_SECONDS = _env_int(
+    "FILE_UPLOAD_RATE_LIMIT_WINDOW_SECONDS", 60
+)
+MAX_REQUEST_BODY_BYTES = _env_int("MAX_REQUEST_BODY_BYTES", 25 * 1024 * 1024)
+CHAT_GENERATION_LEASE_SECONDS = _env_int("CHAT_GENERATION_LEASE_SECONDS", 180)
+for _name, _value in {
+    "FILE_UPLOAD_MAX_BYTES": FILE_UPLOAD_MAX_BYTES,
+    "FILE_UPLOAD_MAX_FILES_PER_OWNER": FILE_UPLOAD_MAX_FILES_PER_OWNER,
+    "FILE_UPLOAD_MAX_TOTAL_BYTES_PER_OWNER": FILE_UPLOAD_MAX_TOTAL_BYTES_PER_OWNER,
+    "FILE_UPLOAD_RATE_LIMIT_ATTEMPTS": FILE_UPLOAD_RATE_LIMIT_ATTEMPTS,
+    "FILE_UPLOAD_RATE_LIMIT_WINDOW_SECONDS": FILE_UPLOAD_RATE_LIMIT_WINDOW_SECONDS,
+    "MAX_REQUEST_BODY_BYTES": MAX_REQUEST_BODY_BYTES,
+    "CHAT_GENERATION_LEASE_SECONDS": CHAT_GENERATION_LEASE_SECONDS,
+}.items():
+    if _value <= 0:
+        raise RuntimeError(f"{_name} 必须大于 0")
+
+
 def _validate_jwt_secret(value: str | None) -> str:
     """校验 JWT 对称签名密钥，并在配置不安全时阻止应用启动。"""
     if value is None or not value.strip():
@@ -60,6 +86,14 @@ def _validate_jwt_secret(value: str | None) -> str:
     if len(secret.encode("utf-8")) < 32:
         raise RuntimeError("JWT_SECRET_KEY 至少需要 32 字节")
     return secret
+
+
+def _validate_jwt_algorithm(value: str | None) -> str:
+    """只允许与当前对称密钥配置模型相符的 HMAC JWT 算法。"""
+    algorithm = (value or "HS256").strip().upper()
+    if algorithm not in {"HS256", "HS384", "HS512"}:
+        raise RuntimeError("JWT_ALGORITHM 仅允许 HS256、HS384 或 HS512")
+    return algorithm
 
 
 TORTOISE_ORM = {
@@ -110,7 +144,7 @@ AI_CONFIG = {
         "AI_LLM_CIRCUIT_RECOVERY_SECONDS", 30.0
     ),
     "embedding_model": os.getenv("DASHSCOPE_EMBEDDING_MODEL", "text-embedding-v2"),
-    # 个人开发迁移默认仍使用 Chroma；Qdrant 仅在显式配置时启用。
+    # 默认使用 Chroma；仅在明确配置时启用 Qdrant。
     "vector_store_provider": os.getenv(
         "AI_VECTOR_STORE_PROVIDER", "chroma"
     ).strip().lower(),
@@ -126,6 +160,7 @@ AI_CONFIG = {
     "qdrant_prefer_grpc": _env_bool("AI_QDRANT_PREFER_GRPC", False),
     "qdrant_batch_size": _env_int("AI_QDRANT_BATCH_SIZE", 100),
     "max_history": _env_int("AI_MAX_HISTORY", 20),
+    "max_concurrent_requests": _env_int("AI_MAX_CONCURRENT_REQUESTS", 8),
     "top_k": _env_int("AI_TOP_K", 3),
     "rag_candidate_k": _env_int("AI_RAG_CANDIDATE_K", 8),
     "rag_dense_candidate_k": _env_int("AI_RAG_DENSE_CANDIDATE_K", 50),
@@ -145,13 +180,23 @@ AI_CONFIG = {
     ),
     "rag_reranker_max_length": _env_int("AI_RAG_RERANKER_MAX_LENGTH", 0),
     "rag_audit_enabled": _env_bool("AI_RAG_AUDIT_ENABLED", True),
-    # Phase 5：覆盖路由、改写、检索、生成和校验的整条请求截止时间。
+    "rag_trace_retention_days": _env_int("AI_RAG_TRACE_RETENTION_DAYS", 90),
+    "rag_trace_cleanup_batch_size": _env_int(
+        "AI_RAG_TRACE_CLEANUP_BATCH_SIZE", 1000
+    ),
+    "rag_trace_cleanup_interval_seconds": _env_int(
+        "AI_RAG_TRACE_CLEANUP_INTERVAL_SECONDS", 3600
+    ),
+    "rag_observability_max_rows": _env_int(
+        "AI_RAG_OBSERVABILITY_MAX_ROWS", 50000
+    ),
+    # RAG 请求从路由到答案校验的总超时时间。
     "rag_request_deadline_seconds": _env_float(
         "AI_RAG_REQUEST_DEADLINE_SECONDS", 75.0
     ),
     "rag_lexical_min_score": _env_float("AI_RAG_LEXICAL_MIN_SCORE", 0.08),
     "rag_context_tokens": _env_int("AI_RAG_CONTEXT_TOKENS", 2800),
-    # P4 Context Packing：标题、来源、Node ID、正文和省略标记共同计入总预算。
+    # 上下文预算包含标题、来源、节点标识、正文和省略标记。
     # 普通 Node 使用软上限；原子命令允许借用软上限但不得突破总预算。
     "rag_context_min_node_tokens": _env_int(
         "AI_RAG_CONTEXT_MIN_NODE_TOKENS", 48
@@ -178,7 +223,7 @@ AI_CONFIG = {
         "AI_RAG_GROUNDING_VALIDATION_RETRIES", 1
     ),
     "rag_query_history_turns": _env_int("AI_RAG_QUERY_HISTORY_TURNS", 2),
-    # Phase 3 先离线评测，生产 Router/Classifier/Rewrite 必须由人工再次确认后开启。
+    # 路由与问题改写默认关闭；完成离线评测后再启用。
     "rag_phase3_router_enabled": _env_bool(
         "AI_RAG_PHASE3_ROUTER_ENABLED", False
     ),
@@ -200,7 +245,7 @@ AI_CONFIG = {
         "AI_RAG_EMBEDDING_CACHE_ENABLED", True
     ),
     "rag_embedding_cache_path": os.getenv("AI_RAG_EMBEDDING_CACHE_PATH", ""),
-    # Phase 4B 默认关闭；完成本地 OCR 路由门禁后再由人工启用。
+    # OCR 默认关闭，完成文件类型与资源限制检查后再启用。
     "rag_ocr_enabled": _env_bool("AI_RAG_OCR_ENABLED", False),
     "rag_ocr_tesseract_path": os.getenv("AI_RAG_OCR_TESSERACT_PATH", ""),
     "rag_ocr_pdftoppm_path": os.getenv("AI_RAG_OCR_PDFTOPPM_PATH", ""),
@@ -215,7 +260,7 @@ AI_CONFIG = {
     "rag_ocr_min_chars_per_page": _env_int(
         "AI_RAG_OCR_MIN_CHARS_PER_PAGE", 20
     ),
-    # Phase 4C 离线通过后才在生产环境启用发布硬门禁。
+    # 发布前验证默认关闭，评测通过后可启用。
     "rag_release_smoke_required": _env_bool(
         "AI_RAG_RELEASE_SMOKE_REQUIRED", False
     ),
@@ -223,7 +268,7 @@ AI_CONFIG = {
         "AI_RAG_RELEASE_SMOKE_SET_PATH"
     ) or str(BASE_DIR.parent / "config" / "rag_phase4_release_smoke_v0.json"),
     "rag_max_upload_bytes": _env_int("AI_RAG_MAX_UPLOAD_BYTES", 20 * 1024 * 1024),
-    # Phase 6：解析前上传安全门禁；人工已确认生产 Fail Closed 策略。
+    # 解析前上传安全检查默认开启，检查失败时拒绝上传。
     "rag_upload_security_enabled": _env_bool("AI_RAG_UPLOAD_SECURITY_ENABLED", True),
     "rag_archive_max_entries": _env_int("AI_RAG_ARCHIVE_MAX_ENTRIES", 5000),
     "rag_archive_max_uncompressed_bytes": _env_int(
@@ -261,7 +306,7 @@ AI_CONFIG = {
     "rag_parser_cpu_limit_seconds": _env_int(
         "AI_RAG_PARSER_CPU_LIMIT_SECONDS", 60
     ),
-    # P1 原始文件、DocStore 和发布清单的本地持久化根目录。
+    # 原始文档、文档存储和发布清单的持久化目录。
     # 该目录与 Chroma 分离：前者是可追溯事实源，后者是可重建派生物。
     "rag_artifact_path": os.getenv(
         "AI_RAG_ARTIFACT_PATH"
@@ -279,10 +324,13 @@ AI_CONFIG = {
 
 # JWT 配置
 JWT_SECRET_KEY = _validate_jwt_secret(os.getenv("JWT_SECRET_KEY"))
-JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
+JWT_ALGORITHM = _validate_jwt_algorithm(os.getenv("JWT_ALGORITHM"))
 JWT_ACCESS_EXPIRE_MINUTES = _env_int("JWT_ACCESS_EXPIRE_MINUTES", 15)
 JWT_REFRESH_EXPIRE_DAYS = _env_int("JWT_REFRESH_EXPIRE_DAYS", 7)
 JWT_COOKIE_SECURE = _env_bool("JWT_COOKIE_SECURE", False)
+ALLOW_LEGACY_PLAINTEXT_PASSWORDS = _env_bool(
+    "ALLOW_LEGACY_PLAINTEXT_PASSWORDS", True
+)
 JWT_COOKIE_SAMESITE = os.getenv("JWT_COOKIE_SAMESITE", "lax").lower()
 if JWT_COOKIE_SAMESITE not in {"lax", "strict", "none"}:
     raise RuntimeError("JWT_COOKIE_SAMESITE 必须为 lax、strict 或 none")
@@ -295,14 +343,28 @@ CSRF_COOKIE_NAME = "csrf_token"
 
 # 登录限流
 LOGIN_RATE_LIMIT_ATTEMPTS = _env_int("LOGIN_RATE_LIMIT_ATTEMPTS", 5)
+LOGIN_IP_RATE_LIMIT_ATTEMPTS = _env_int("LOGIN_IP_RATE_LIMIT_ATTEMPTS", 25)
 LOGIN_RATE_LIMIT_WINDOW_SECONDS = _env_int("LOGIN_RATE_LIMIT_WINDOW_SECONDS", 300)
 LOGIN_RATE_LIMIT_LOCK_SECONDS = _env_int("LOGIN_RATE_LIMIT_LOCK_SECONDS", 900)
+AUTH_STATE_CLEANUP_INTERVAL_SECONDS = _env_int(
+    "AUTH_STATE_CLEANUP_INTERVAL_SECONDS", 300
+)
+AUTH_STATE_CLEANUP_BATCH_SIZE = _env_int("AUTH_STATE_CLEANUP_BATCH_SIZE", 1000)
+SELF_REGISTRATION_ENABLED = _env_bool("SELF_REGISTRATION_ENABLED", False)
+REGISTRATION_RATE_LIMIT_ATTEMPTS = _env_int(
+    "REGISTRATION_RATE_LIMIT_ATTEMPTS", 3
+)
+REGISTRATION_RATE_LIMIT_WINDOW_SECONDS = _env_int(
+    "REGISTRATION_RATE_LIMIT_WINDOW_SECONDS", 3600
+)
 
 # 带凭据的 CORS 不能使用 "*"，生产环境应显式配置真实前端域名。
 CORS_ALLOWED_ORIGINS = _env_list(
     "CORS_ALLOWED_ORIGINS",
     ["http://localhost:5173", "http://127.0.0.1:5173"],
 )
+if "*" in CORS_ALLOWED_ORIGINS:
+    raise RuntimeError("CORS_ALLOWED_ORIGINS 使用认证 Cookie 时不能包含通配符 *")
 
 # 远程 GPU 服务器配置（凭据仅在后端使用）
 GPU_SERVER_CONFIG = {
@@ -358,9 +420,18 @@ TRAINING_EXECUTOR_CONFIG = {
     "connect_timeout": _env_float("TRAINING_CONNECT_TIMEOUT", 8.0),
     "command_timeout": _env_float("TRAINING_COMMAND_TIMEOUT", 20.0),
     "monitor_interval": _env_float("TRAINING_MONITOR_INTERVAL_SECONDS", 5.0),
+    "stop_grace_seconds": _env_float("TRAINING_STOP_GRACE_SECONDS", 30.0),
+    "force_kill_retry_seconds": _env_float(
+        "TRAINING_FORCE_KILL_RETRY_SECONDS",
+        30.0,
+    ),
     "max_pending_jobs_per_user": _env_int(
         "TRAINING_MAX_PENDING_JOBS_PER_USER",
         3,
+    ),
+    "max_pending_jobs_total": _env_int(
+        "TRAINING_MAX_PENDING_JOBS_TOTAL",
+        100,
     ),
     "max_concurrent_jobs": _env_int(
         "TRAINING_MAX_CONCURRENT_JOBS",
@@ -413,5 +484,11 @@ INFERENCE_EXECUTOR_CONFIG = {
     ),
     "max_concurrent_jobs": _env_int("INFERENCE_MAX_CONCURRENT_JOBS", 2),
     "max_pending_jobs_per_user": _env_int("INFERENCE_MAX_PENDING_JOBS_PER_USER", 3),
+    "max_pending_jobs_total": _env_int("INFERENCE_MAX_PENDING_JOBS_TOTAL", 100),
     "max_runtime_seconds": _env_int("INFERENCE_MAX_RUNTIME_SECONDS", 1800),
+    "stop_grace_seconds": _env_float("INFERENCE_STOP_GRACE_SECONDS", 30.0),
+    "force_kill_retry_seconds": _env_float(
+        "INFERENCE_FORCE_KILL_RETRY_SECONDS",
+        30.0,
+    ),
 }

@@ -1,5 +1,6 @@
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -15,12 +16,13 @@ from models import (  # noqa: E402
     Admin,
     Algorithm,
     Dataset,
+    GpuLease,
     InferenceJob,
     TrainingJob,
 )
 from services.inference_executor_service import (  # noqa: E402
-    InferenceExecutorError,
     InferenceExecutorService,
+    _age_seconds,
 )
 from services.training_executor_service import (  # noqa: E402
     training_executor_service,
@@ -28,8 +30,10 @@ from services.training_executor_service import (  # noqa: E402
 
 
 class _FakeAsyncReader:
-    def __init__(self, content):
+    def __init__(self, content, on_read=None):
         self._content = content
+        self._on_read = on_read
+        self._offset = 0
 
     async def __aenter__(self):
         return self
@@ -37,17 +41,27 @@ class _FakeAsyncReader:
     async def __aexit__(self, *exc_info):
         return False
 
-    async def read(self):
-        return self._content
+    async def read(self, size=-1):
+        if self._on_read is not None:
+            await self._on_read()
+        if self._offset >= len(self._content):
+            return self._content[0:0]
+        if size is None or size < 0:
+            size = len(self._content) - self._offset
+        chunk = self._content[self._offset:self._offset + size]
+        self._offset += len(chunk)
+        return chunk
 
 
 class _FakeSftpClient:
     """按需抛出指定异常或返回固定内容，模拟远程文件状态。"""
 
-    def __init__(self, *, open_error=None, stat_error=None, open_content=None):
+    def __init__(
+        self, *, open_error=None, open_content=None, on_read=None
+    ):
         self._open_error = open_error
-        self._stat_error = stat_error
         self._open_content = open_content
+        self._on_read = on_read
 
     def open(self, path, mode="r"):
         # 真实 asyncssh 在进入 async with 上下文时抛出缺失异常；
@@ -55,14 +69,8 @@ class _FakeSftpClient:
         if self._open_error is not None:
             raise self._open_error
         if self._open_content is not None:
-            return _FakeAsyncReader(self._open_content)
+            return _FakeAsyncReader(self._open_content, self._on_read)
         raise AssertionError("测试不应读取到远程文件内容")
-
-    async def stat(self, path):
-        if self._stat_error is not None:
-            raise self._stat_error
-        raise AssertionError("测试不应读取到远程文件属性")
-
 
 class _FakeConnection:
     def __init__(self, sftp, *, run_exit_status=0):
@@ -98,6 +106,12 @@ def _running_job():
 
 
 class InferenceReconcileMissingManifestTests(unittest.IsolatedAsyncioTestCase):
+    def test_utc_mysql_timestamp_with_local_timezone_uses_elapsed_seconds(self):
+        started = datetime(2026, 11, 15, 7, 28, 17, tzinfo=timezone(timedelta(hours=8)))
+        now = datetime(2026, 11, 15, 7, 28, 19, tzinfo=timezone.utc)
+        with mock.patch("services.inference_executor_service._now", return_value=now):
+            self.assertEqual(_age_seconds(started), 2)
+
     async def _reconcile_with_sftp_error(self, error):
         service = InferenceExecutorService()
         job = _running_job()
@@ -123,30 +137,6 @@ class InferenceReconcileMissingManifestTests(unittest.IsolatedAsyncioTestCase):
             FileNotFoundError("/home/adtrainer/inference-runs/job-1/manifest.json")
         )
         self.assertIs(result, job)
-
-
-class InferenceReadOutputMissingTests(unittest.IsolatedAsyncioTestCase):
-    async def _read_output_with_error(self, error):
-        service = InferenceExecutorService()
-        job = _running_job()
-        connection = _FakeConnection(_FakeSftpClient(stat_error=error))
-        with mock.patch.object(
-            training_executor_service, "_connect", new=_async_value(connection)
-        ):
-            await service.read_output(job, "raw.log")
-        self.assertTrue(connection.closed)
-
-    async def test_sftp_no_such_file_maps_to_friendly_error(self):
-        with self.assertRaises(InferenceExecutorError) as ctx:
-            await self._read_output_with_error(
-                asyncssh.SFTPNoSuchFile("no such file")
-            )
-        self.assertIn("不存在", str(ctx.exception))
-
-    async def test_file_not_found_maps_to_friendly_error(self):
-        with self.assertRaises(InferenceExecutorError) as ctx:
-            await self._read_output_with_error(FileNotFoundError("raw.log"))
-        self.assertIn("不存在", str(ctx.exception))
 
 
 class InferenceServerInheritanceTests(unittest.IsolatedAsyncioTestCase):
@@ -274,7 +264,9 @@ class InferenceLivenessTests(unittest.IsolatedAsyncioTestCase):
         )
         result = await self._reconcile_with(connection_probe, run_exit_status=0)
         self.assertEqual(result.status, "RUNNING")
-        self.assertIn("/bin/kill -0 4242", self.probe_commands)
+        self.assertTrue(
+            any("/bin/kill -0 -- -4242" in item for item in self.probe_commands)
+        )
 
     async def test_terminal_manifest_finishes_job(self):
         result = await self._reconcile_with(
@@ -286,6 +278,37 @@ class InferenceLivenessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "SUCCEEDED")
         self.assertEqual(result.result_json, {"x": 1})
         self.assertIsNone(result.assigned_gpu)
+
+    async def test_terminal_manifest_does_not_overwrite_concurrent_terminal_state(self):
+        await InferenceJob.filter(id=self.job.id).update(assigned_gpu=0)
+        await GpuLease.create(
+            gpu_index=0,
+            workload_type="INFERENCE",
+            workload_id=self.job.id,
+        )
+
+        async def finalize_elsewhere():
+            await InferenceJob.filter(id=self.job.id).update(
+                status="LOST",
+                failure_reason="并发收敛已确认进程失联",
+                result_json={"source": "concurrent"},
+            )
+
+        result = await self._reconcile_with(
+            _FakeSftpClient(
+                open_content=(
+                    '{"status": "SUCCEEDED", "exit_code": 0, '
+                    '"result": {"source": "manifest"}}'
+                ),
+                on_read=finalize_elsewhere,
+            ),
+            run_exit_status=0,
+        )
+
+        self.assertEqual(result.status, "LOST")
+        self.assertEqual(result.failure_reason, "并发收敛已确认进程失联")
+        self.assertEqual(result.result_json, {"source": "concurrent"})
+        self.assertEqual(await GpuLease.all().count(), 1)
 
     async def test_failed_manifest_uses_adapter_key_from_job_snapshot(self):
         # 💭#7 回归：失败原因中的算法名来自任务快照，而非硬编码 PBAS。

@@ -26,6 +26,7 @@ from models import (  # noqa: E402
     Algorithm,
     Dataset,
     GpuLease,
+    InferenceAudit,
     InferenceJob,
     TrainingJob,
 )
@@ -164,6 +165,50 @@ class InferenceResilienceTests(unittest.IsolatedAsyncioTestCase):
         defaults.update(overrides)
         return await InferenceJob.create(**defaults)
 
+    async def test_cancel_queued_job_is_terminal_without_remote_signal(self):
+        job = await self._create_inference_job()
+
+        with mock.patch.object(
+            self.service,
+            "_signal_launcher",
+            new=mock.AsyncMock(),
+        ) as signal:
+            result = await self.service.cancel_job(
+                job.id,
+                actor={"user_id": 7, "role": "用户"},
+            )
+
+        self.assertEqual(result.status, "STOPPED")
+        self.assertIsNotNone(result.finished_at)
+        signal.assert_not_awaited()
+        audit = await InferenceAudit.get(job_id=job.id)
+        self.assertEqual(audit.action, "JOB_CANCEL")
+        self.assertEqual(audit.actor_id, 7)
+
+    async def test_stop_running_job_persists_intent_audit_and_signals(self):
+        job = await self._create_inference_job(
+            status="RUNNING",
+            launcher_pid=4242,
+            remote_run_dir="/runs/res-inf",
+        )
+
+        with mock.patch.object(
+            self.service,
+            "_signal_launcher",
+            new=mock.AsyncMock(),
+        ) as signal:
+            result = await self.service.stop_job(
+                job.id,
+                actor={"user_id": 7, "role": "用户"},
+            )
+
+        self.assertEqual(result.status, "STOPPING")
+        self.assertIsNotNone(result.stop_requested_at)
+        signal.assert_awaited_once_with(4242, "res-inf", "TERM")
+        audit = await InferenceAudit.get(job_id=job.id)
+        self.assertEqual(audit.action, "JOB_STOP")
+        self.assertEqual(audit.actor_role, "用户")
+
     # ------------------------------------------------------------------
     # F9：排队期间训练产物失效 → FAILED 终态
     # ------------------------------------------------------------------
@@ -214,6 +259,26 @@ class InferenceResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIsInstance(ctx.exception, InferencePermanentError)
         await job.refresh_from_db()
         self.assertEqual(job.status, "QUEUED")
+
+    async def test_direct_dispatch_respects_global_concurrency_limit(self):
+        limit = int(self.service.config["max_concurrent_jobs"])
+        for index in range(limit):
+            await self._create_inference_job(
+                job_no=f"active-inference-{index}",
+                status="RUNNING" if index == 0 else "STOPPING",
+                assigned_gpu=index,
+            )
+        queued = await self._create_inference_job(job_no="queued-at-capacity")
+
+        with mock.patch.object(
+            self.service,
+            "_resolve_source",
+            new=mock.AsyncMock(),
+        ) as resolve:
+            result = await self.service.dispatch_job(queued.id)
+
+        self.assertEqual(result.status, "QUEUED")
+        resolve.assert_not_awaited()
 
     @staticmethod
     def _raise(exc):
@@ -293,8 +358,8 @@ class InferenceResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await GpuLease.all().count(), 0)
 
     async def test_dispatch_does_not_overwrite_lost_terminal_state(self):
-        # 启动期间 reconcile 已把任务收敛为 LOST 并释放租约时，dispatch
-        # 的 RUNNING 落库必须条件失败并回收远程进程，而不是覆盖终态。
+        # 启动意图落库时如果任务已被并发收敛，必须在
+        # 执行 nohup 前终止，既不覆盖终态也不产生远程进程。
         job = await self._create_inference_job()
         service = InferenceExecutorService()
         service._resolve_source = self._async_value(_resolved_tuple())
@@ -320,11 +385,71 @@ class InferenceResilienceTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(InferenceExecutorError) as ctx:
                 await service.dispatch_job(job.id)
 
-        self.assertIn("宽限期", str(ctx.exception))
+        self.assertIn("状态已变化", str(ctx.exception))
         await job.refresh_from_db()
         self.assertEqual(job.status, "LOST")  # 终态未被覆盖回 RUNNING
-        self.assertEqual(terminated, [4242])  # 远程进程被尽力回收
+        self.assertEqual(terminated, [])  # nohup 尚未执行
         self.assertEqual(await GpuLease.all().count(), 0)
+
+    async def test_stale_starting_recovers_pid_marker_and_keeps_lease(self):
+        job = await self._create_inference_job(
+            status="STARTING",
+            assigned_gpu=0,
+            started_at=_now() - timedelta(seconds=120),
+            remote_control_dir="/control/res-inf",
+            remote_run_dir="/runs/res-inf",
+        )
+        await GpuLease.create(gpu_index=0, workload_type="INFERENCE", workload_id=job.id)
+
+        with mock.patch.object(
+            training_executor_service,
+            "_resolve_starting_launcher",
+            new=mock.AsyncMock(return_value=(4242, False)),
+        ):
+            result = await self.service.reconcile_job(job, connection=_LaunchConnection())
+
+        self.assertEqual(result.status, "RUNNING")
+        self.assertEqual(result.launcher_pid, 4242)
+        self.assertEqual(await GpuLease.all().count(), 1)
+
+    async def test_stale_starting_ssh_outage_keeps_lease(self):
+        job = await self._create_inference_job(
+            status="STARTING",
+            assigned_gpu=0,
+            started_at=_now() - timedelta(seconds=120),
+            remote_control_dir="/control/res-inf",
+            remote_run_dir="/runs/res-inf",
+        )
+        await GpuLease.create(gpu_index=0, workload_type="INFERENCE", workload_id=job.id)
+
+        with mock.patch.object(
+            training_executor_service,
+            "_resolve_starting_launcher",
+            new=mock.AsyncMock(side_effect=TrainingExecutorError("ssh down")),
+        ):
+            with self.assertRaises(TrainingExecutorError):
+                await self.service.reconcile_job(job, connection=_LaunchConnection())
+
+        await job.refresh_from_db()
+        self.assertEqual(job.status, "STARTING")
+        self.assertEqual(await GpuLease.all().count(), 1)
+
+    async def test_ambiguous_launch_failure_keeps_lease(self):
+        job = await self._create_inference_job(
+            status="STARTING",
+            assigned_gpu=0,
+            started_at=_now(),
+            remote_control_dir="/control/res-inf",
+            remote_run_dir="/runs/res-inf",
+        )
+        await GpuLease.create(gpu_index=0, workload_type="INFERENCE", workload_id=job.id)
+
+        await self.service._abandon_launch(job, None, "ssh response lost")
+
+        await job.refresh_from_db()
+        self.assertEqual(job.status, "STARTING")
+        self.assertIn("待确认", job.failure_reason)
+        self.assertEqual(await GpuLease.all().count(), 1)
 
     @staticmethod
     def _async_value(value):
@@ -337,7 +462,7 @@ class InferenceResilienceTests(unittest.IsolatedAsyncioTestCase):
     # 运行超时（修正后的时间基准）
     # ------------------------------------------------------------------
 
-    async def test_runtime_timeout_fails_job_and_releases_lease(self):
+    async def test_runtime_timeout_keeps_lease_while_process_group_is_alive(self):
         job = await self._create_inference_job(
             status="RUNNING",
             assigned_gpu=0,
@@ -347,18 +472,80 @@ class InferenceResilienceTests(unittest.IsolatedAsyncioTestCase):
             - timedelta(seconds=self.service.config["max_runtime_seconds"] + 120),
         )
         await GpuLease.create(gpu_index=0, workload_type="INFERENCE", workload_id=job.id)
-        connection = _LaunchConnection()
+        connection = _LaunchConnection(
+            sftp=_NoManifestSftp(asyncssh.SFTPNoSuchFile("no manifest"))
+        )
 
         with mock.patch.object(
             training_executor_service, "_connect", new=_connect_returning(connection)
         ):
             result = await self.service.reconcile_job(job)
 
-        self.assertEqual(result.status, "FAILED")
+        self.assertEqual(result.status, "STOPPING")
         self.assertIn("超时", result.failure_reason)
-        self.assertEqual(await GpuLease.all().count(), 0)
+        self.assertIsNotNone(result.stop_requested_at)
+        self.assertEqual(await GpuLease.all().count(), 1)
         self.assertTrue(
             any("kill -TERM -- -4242" in cmd for cmd in connection.commands)
+        )
+
+    async def test_expired_stop_grace_sends_sigkill_and_keeps_live_lease(self):
+        job = await self._create_inference_job(
+            status="STOPPING",
+            assigned_gpu=0,
+            launcher_pid=4242,
+            remote_run_dir="/runs/res-inf",
+            started_at=_now() - timedelta(seconds=3600),
+            stop_requested_at=_now() - timedelta(seconds=60),
+            failure_reason="推理任务运行超时，正在停止远程进程组",
+        )
+        await GpuLease.create(gpu_index=0, workload_type="INFERENCE", workload_id=job.id)
+        self.service.config = {
+            **self.service.config,
+            "stop_grace_seconds": 1,
+            "force_kill_retry_seconds": 30,
+        }
+        connection = _LaunchConnection(
+            sftp=_NoManifestSftp(asyncssh.SFTPNoSuchFile("no manifest"))
+        )
+
+        result = await self.service.reconcile_job(job, connection=connection)
+
+        self.assertEqual(result.status, "STOPPING")
+        self.assertIsNotNone(result.force_kill_sent_at)
+        self.assertTrue(
+            any("/bin/kill -KILL -- -4242" in item for item in connection.commands)
+        )
+        self.assertEqual(await GpuLease.all().count(), 1)
+
+    async def test_timeout_releases_lease_only_after_process_group_is_gone(self):
+        job = await self._create_inference_job(
+            status="RUNNING",
+            assigned_gpu=0,
+            launcher_pid=4242,
+            remote_run_dir="/runs/res-inf",
+            started_at=_now()
+            - timedelta(seconds=self.service.config["max_runtime_seconds"] + 120),
+        )
+        await GpuLease.create(gpu_index=0, workload_type="INFERENCE", workload_id=job.id)
+        connection = _LaunchConnection(
+            sftp=_NoManifestSftp(asyncssh.SFTPNoSuchFile("no manifest"))
+        )
+
+        async def run(command, check=True, timeout=None):
+            connection.commands.append(command)
+            return SimpleNamespace(
+                stdout="",
+                exit_status=1 if "/bin/kill -0" in command else 0,
+            )
+
+        connection.run = run
+        result = await self.service.reconcile_job(job, connection=connection)
+
+        self.assertEqual(result.status, "FAILED")
+        self.assertEqual(await GpuLease.all().count(), 0)
+        self.assertTrue(
+            any("/bin/kill -0 -- -4242" in item for item in connection.commands)
         )
 
     async def test_running_job_within_max_runtime_untouched_by_timeout(self):

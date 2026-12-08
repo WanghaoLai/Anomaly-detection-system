@@ -1,8 +1,9 @@
 import asyncio
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from tortoise import Tortoise
 
@@ -11,6 +12,9 @@ BACKEND_DIR = Path(__file__).parents[1] / "fastapi-app"
 sys.path.insert(0, str(BACKEND_DIR))
 
 from services.chat_service import ChatService  # noqa: E402
+from api.rag_observability import collect_rag_observability_metrics  # noqa: E402
+from common.rag_trace_cleanup import purge_expired_rag_traces  # noqa: E402
+from settings import AI_CONFIG  # noqa: E402
 from services.rag.operations import (  # noqa: E402
     RagAuditRecorder,
     RagRequestDeadlineExceeded,
@@ -111,6 +115,51 @@ class Phase5AuditMergeTests(unittest.IsolatedAsyncioTestCase):
             row.stage_durations_ms,
             {"router": 1.0, "dense": 2.0},
         )
+
+    async def test_trace_cleanup_is_retention_bound_and_batched(self):
+        from models import RagRetrievalTrace
+
+        now = datetime.now(timezone.utc)
+        for index in range(3):
+            trace = await RagRetrievalTrace.create(
+                id=f"cleanup-{index}",
+                query_hash=str(index) * 64,
+                status="completed",
+            )
+            created_at = now - timedelta(days=40 if index < 2 else 1)
+            await RagRetrievalTrace.filter(id=trace.id).update(created_at=created_at)
+
+        with patch.dict(
+            AI_CONFIG,
+            {"rag_trace_retention_days": 30, "rag_trace_cleanup_batch_size": 1},
+        ):
+            self.assertEqual(await purge_expired_rag_traces(now=now), 1)
+            self.assertEqual(await purge_expired_rag_traces(now=now), 1)
+            self.assertEqual(await purge_expired_rag_traces(now=now), 0)
+
+        self.assertEqual(
+            await RagRetrievalTrace.all().values_list("id", flat=True),
+            ["cleanup-2"],
+        )
+
+    async def test_observability_query_reports_hard_row_limit(self):
+        from models import RagRetrievalTrace
+
+        for index in range(3):
+            await RagRetrievalTrace.create(
+                id=f"metric-{index}",
+                query_hash=str(index) * 64,
+                status="completed",
+                mode="knowledge_base",
+                stage_durations_ms={"request_total": float(index)},
+            )
+
+        metrics = await collect_rag_observability_metrics(7, max_rows=2)
+
+        self.assertEqual(metrics["valid_requests"], 3)
+        self.assertEqual(metrics["sampled_valid_requests"], 2)
+        self.assertEqual(metrics["sample"]["included_rows"], 2)
+        self.assertTrue(metrics["sample"]["truncated"])
 
 
 if __name__ == "__main__":

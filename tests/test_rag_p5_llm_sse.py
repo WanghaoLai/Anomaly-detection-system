@@ -10,10 +10,13 @@ BACKEND_DIR = Path(__file__).parents[1] / "fastapi-app"
 sys.path.insert(0, str(BACKEND_DIR))
 
 from services.llm_service import (  # noqa: E402
+    LLMCircuitOpenError,
     LLMGenerationError,
+    LLMProtocolError,
     LLMService,
     LLMTimeoutError,
 )
+from services.rag.answering.llm_types import CircuitBreaker  # noqa: E402
 from services.rag.operations.sse import PUBLIC_FAILURE_MESSAGES, encode_sse  # noqa: E402
 
 
@@ -43,6 +46,19 @@ class LLMAndSSEStateTests(unittest.TestCase):
                 asyncio.run(service.chat([{"role": "user", "content": "hi"}]))
 
         self.assertEqual(captured.exception.code, "generation_failed")
+
+    def test_malformed_success_response_counts_toward_circuit_breaker(self):
+        service = LLMService("test", timeout_seconds=1)
+        service.circuit_breaker = CircuitBreaker(1, 60)
+        post = AsyncMock(return_value={"choices": []})
+
+        with patch("services.llm_service.LLMService._post", new=post):
+            with self.assertRaises(LLMProtocolError):
+                asyncio.run(service.chat([{"role": "user", "content": "hi"}]))
+            with self.assertRaises(LLMCircuitOpenError):
+                asyncio.run(service.chat([{"role": "user", "content": "again"}]))
+
+        self.assertEqual(post.await_count, 1)
 
     def test_sse_status_is_explicit_and_json_encoded(self):
         encoded = encode_sse({

@@ -4,10 +4,10 @@
       <div style="flex: 1">
         <div style="padding-left: 20px; display: flex; align-items: center">
           <img src="@/assets/imgs/logo.jpg" alt="" style="width: 38px; border-radius: 50%; border: 2px solid rgba(255,255,255,0.3)">
-          <div class="header-title">机器人与智能系统实验室 · 异常检测系统</div>
+          <div class="header-title">工业视觉异常检测管理系统</div>
         </div>
       </div>
-      <div class="time-display">
+      <div v-if="TIME_DISPLAY_ENABLED" class="time-display">
         <el-icon><Clock /></el-icon>
         <span class="time-text">{{ currentTime }}</span>
       </div>
@@ -128,8 +128,9 @@
           </el-menu-item>
         </el-menu>
         <div class="sidebar-copyright">
+          <div class="sidebar-version">{{ APP_VERSION }}</div>
           <div>Copyright &copy; 2026</div>
-          <div>机器人与智能系统实验室</div>
+          <div>工业视觉异常检测管理系统</div>
           <div>All Rights Reserved</div>
         </div>
       </div>
@@ -152,7 +153,10 @@ import {
   SwitchButton, TrendCharts, UploadFilled, User,
 } from "@element-plus/icons-vue";
 import request from "@/utils/request";
-import { clearAuthState } from "@/utils/auth";
+import { clearAuthState, loadAuthenticatedUser } from "@/utils/auth";
+import { APP_VERSION } from "@/utils/version";
+
+const TIME_DISPLAY_ENABLED = false
 
 const currentTime = ref('')
 let timer = null
@@ -170,8 +174,10 @@ const updateTime = () => {
 }
 
 onMounted(() => {
-  updateTime()
-  timer = setInterval(updateTime, 1000)
+  if (TIME_DISPLAY_ENABLED) {
+    updateTime()
+    timer = setInterval(updateTime, 1000)
+  }
 })
 
 onUnmounted(() => {
@@ -179,7 +185,7 @@ onUnmounted(() => {
 })
 
 const data = reactive({
-  user: JSON.parse(localStorage.getItem('system-user') || '{}')
+  user: loadAuthenticatedUser()
 })
 
 if (!data.user?.id) {
@@ -188,7 +194,7 @@ if (!data.user?.id) {
 }
 
 const updateUser = () => {
-  data.user = JSON.parse(localStorage.getItem('system-user') || '{}')
+  data.user = loadAuthenticatedUser()
 }
 
 const logout = async () => {
@@ -325,6 +331,13 @@ const logout = async () => {
   line-height: 1.6;
   color: rgba(255, 255, 255, 0.25);
   border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.sidebar-version {
+  margin-bottom: 4px;
+  font-weight: 600;
+  letter-spacing: 1.5px;
+  color: rgba(144, 202, 249, 0.75);
 }
 
 .manager-main {

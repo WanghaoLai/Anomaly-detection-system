@@ -119,14 +119,17 @@ class LLMService:
             raise LLMGenerationError(
                 "Qwen 异步 HTTP 调用失败", retryable=True
             ) from exc
-        self.circuit_breaker.success()
         try:
             content = response["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
+            self.circuit_breaker.failure()
             raise LLMProtocolError("Qwen HTTP 响应缺少 choices.message.content") from exc
         if not isinstance(content, str) or not content.strip():
+            self.circuit_breaker.failure()
             raise LLMProtocolError("Qwen HTTP 返回空内容")
         usage = response.get("usage") if isinstance(response, dict) else None
+        # 只有网络调用与响应协议都有效，才算一次真正成功的模型调用。
+        self.circuit_breaker.success()
         return LLMResult(
             text=content,
             model=str(response.get("model") or self.model),
@@ -193,11 +196,6 @@ class LLMService:
 
     async def chat(self, messages: list, system_prompt: str = None) -> str:
         return await self._call(messages, system_prompt, structured=False)
-
-    async def chat_with_metadata(
-        self, messages: list, system_prompt: str = None
-    ) -> LLMResult:
-        return await self._call_result(messages, system_prompt, structured=False)
 
     async def chat_structured(
         self,

@@ -9,9 +9,10 @@ sys.path.insert(0, str(BACKEND_DIR))
 from services.rag.core.contracts import Document, Node  # noqa: E402
 from services.rag.answering.prompting import (  # noqa: E402
     HistoryAwareQueryTransformer,
-    NumberedContextBuilder,
-    PromptBuilder,
-    RAGGenerationPipeline,
+)
+from services.rag.answering.context import (  # noqa: E402
+    ContextPacker,
+    ContextPackingPolicy,
 )
 from services.rag.document.pipeline import DocumentIngestionPipeline  # noqa: E402
 from services.rag.search.retrieval import HybridResultSelector, RetrievalPolicy  # noqa: E402
@@ -30,14 +31,6 @@ class _Preprocessor:
 class _Parser:
     def parse(self, document):
         return [Node(document.text, {"token_count": 2, "start": 0, "end": len(document.text)})]
-
-
-class _Generator:
-    async def chat(self, messages, system_prompt=None):
-        return messages[-1]["content"]
-
-    async def chat_stream(self, messages, system_prompt=None):
-        yield messages[-1]["content"]
 
 
 class RagComponentTests(unittest.TestCase):
@@ -67,24 +60,17 @@ class RagComponentTests(unittest.TestCase):
         self.assertEqual(stats["mode"], "hybrid")
         self.assertEqual({item["doc_id"] for item in selected}, {"dense", "exact"})
 
-    def test_query_context_prompt_and_generator_are_independent(self):
+    def test_query_transformer_and_context_packer_are_independent(self):
         query = HistoryAwareQueryTransformer(1).transform(
             "那 macOS 呢？",
             [{"role": "user", "content": "Windows 如何配置？"}],
         )
-        context, _ = NumberedContextBuilder(100).build([
+        packed = ContextPacker(ContextPackingPolicy(token_budget=100)).pack([
             {"content": "配置正文", "filename": "manual.md", "score": 0.9}
         ])
-        pipeline = RAGGenerationPipeline(_Generator(), PromptBuilder(), "system")
 
-        answer = self.run_async(pipeline.generate([], query, context))
-
-        self.assertIn("历史问题：Windows 如何配置？", answer)
-        self.assertIn("[K1] 来源：manual.md", answer)
-
-    def run_async(self, awaitable):
-        import asyncio
-        return asyncio.run(awaitable)
+        self.assertIn("历史问题：Windows 如何配置？", query)
+        self.assertIn("[K1] 来源：manual.md", packed.text)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -29,6 +30,7 @@ from models import (  # noqa: E402
     AuthSession,
     Dataset,
     InferenceJob,
+    StoredFile,
     TrainingJob,
 )
 
@@ -145,6 +147,32 @@ class AdminDeleteTransactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.code, "200")
         self.assertFalse(await Admin.filter(id=2).exists())
         self.assertFalse(await AuthSession.filter(id="target-session").exists())
+
+    async def test_admin_delete_removes_owned_file_after_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            relative_path = "avatars/admin.png"
+            file_path = root / relative_path
+            file_path.parent.mkdir(parents=True)
+            file_path.write_bytes(b"image")
+            await StoredFile.create(
+                id="owned-admin-file",
+                category="avatar",
+                relative_path=relative_path,
+                original_name="admin.png",
+                owner_id=2,
+                owner_role="管理员",
+                access_scope="AUTHENTICATED",
+                size_bytes=5,
+            )
+
+            from unittest.mock import patch
+
+            with patch("services.stored_file_service.FILE_UPLOAD_DIR", root):
+                await admin_delete(2, CURRENT_ADMIN)
+
+            self.assertFalse(await StoredFile.filter(id="owned-admin-file").exists())
+            self.assertFalse(file_path.exists())
 
     async def test_training_job_reference_blocks_admin_delete(self):
         algorithm = await Algorithm.create(

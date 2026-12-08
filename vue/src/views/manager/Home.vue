@@ -3,7 +3,7 @@
     <div class="welcome-banner">
       <div class="welcome-left">
         <div class="welcome-text">欢迎您，{{ data.user.name }}</div>
-        <div class="welcome-sub">欢迎使用机器人与智能系统实验室 · 异常检测系统，祝您今天工作顺利！</div>
+        <div class="welcome-sub">欢迎使用工业视觉异常检测管理系统，祝您今天工作顺利！</div>
       </div>
     </div>
 
@@ -36,10 +36,11 @@
 <script setup>
 import { reactive } from "vue";
 import request from "@/utils/request";
+import { loadAuthenticatedUser } from "@/utils/auth";
 import { ElMessage } from "element-plus";
 
 const data = reactive({
-  user: JSON.parse(localStorage.getItem('system-user') || '{}'),
+  user: loadAuthenticatedUser(),
   noticeData: [],
 })
 

@@ -26,6 +26,17 @@ class ChatMessageRequestValidationTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             MessageRequest(conversation_id=1, message="")
 
+    def test_whitespace_only_messages_are_rejected_for_both_roles(self):
+        with self.assertRaises(ValidationError):
+            MessageRequest(conversation_id=1, message=" \n\t ")
+        with self.assertRaises(ValidationError):
+            AdminMessageRequest(conversation_id=1, message=" \n\t ")
+
+    def test_message_is_trimmed_before_storage_and_generation(self):
+        request = MessageRequest(conversation_id=1, message="  检查 GPU  \n")
+
+        self.assertEqual(request.message, "检查 GPU")
+
     def test_non_positive_conversation_id_rejected(self):
         with self.assertRaises(ValidationError):
             MessageRequest(conversation_id=0, message="hi")

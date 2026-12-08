@@ -19,6 +19,7 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from services.chat_service import ChatService  # noqa: E402
 from services.knowledge_service import KnowledgeService  # noqa: E402
+from services.rag.search import HybridResultSelector, RetrievalPolicy  # noqa: E402
 
 
 def _is_relevant(item: dict, case: dict) -> bool:
@@ -27,7 +28,7 @@ def _is_relevant(item: dict, case: dict) -> bool:
 
 
 def _lexical_score(question: str, document: str) -> float:
-    return ChatService._lexical_score(question, document)
+    return HybridResultSelector.lexical_score(question, document)
 
 
 def _format_dense_results(raw: dict, query_index: int) -> List[dict]:
@@ -60,14 +61,16 @@ def _hybrid_results(
     final_k: int,
     dense_score_threshold: float | None = None,
 ) -> List[dict]:
-    selector = ChatService.__new__(ChatService)
-    selector.rag_candidate_k = 8
-    selector.rag_final_k = final_k
-    selector.rag_score_threshold = (
-        -1.0 if dense_score_threshold is None else dense_score_threshold
-    )
-    selector.rag_lexical_min_score = 0.08
-    selected, _ = selector._select_hybrid_results(
+    selector = HybridResultSelector(RetrievalPolicy(
+        candidate_k=8,
+        final_k=final_k,
+        score_threshold=(
+            -1.0 if dense_score_threshold is None else dense_score_threshold
+        ),
+        hybrid_enabled=True,
+        lexical_min_score=0.08,
+    ))
+    selected, _ = selector.select_hybrid(
         question,
         dense_results,
         all_records,
@@ -81,18 +84,13 @@ def _dense_results_at_threshold(
     final_k: int,
 ) -> List[dict]:
     """用与线上一致的阈值和去重逻辑选择 dense 结果。"""
-    selected = []
-    for item in sorted(
-        dense_results,
-        key=ChatService._result_score,
-        reverse=True,
-    ):
-        if ChatService._result_score(item) < threshold:
-            continue
-        if not ChatService._is_near_duplicate(item, selected):
-            selected.append(item)
-        if len(selected) >= final_k:
-            break
+    selected, _ = HybridResultSelector(RetrievalPolicy(
+        candidate_k=max(8, len(dense_results)),
+        final_k=final_k,
+        score_threshold=threshold,
+        hybrid_enabled=False,
+        lexical_min_score=0.08,
+    )).select_dense(dense_results)
     return selected
 
 

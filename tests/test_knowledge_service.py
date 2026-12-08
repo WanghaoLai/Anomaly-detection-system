@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import tempfile
 import unittest
@@ -10,8 +11,8 @@ BACKEND_DIR = Path(__file__).parents[1] / "fastapi-app"
 sys.path.insert(0, str(BACKEND_DIR))
 
 import services.knowledge_service as knowledge_module  # noqa: E402
+from services.rag.core.access import AccessPrincipal  # noqa: E402
 from services.knowledge_service import (  # noqa: E402
-    INGESTION_SCHEMA_VERSION,
     KnowledgeService,
     _approx_token_len,
     _chunk_paragraphs,
@@ -30,13 +31,6 @@ class FakeMarkdownConverter:
         return SimpleNamespace(markdown=self.markdown)
 
 
-class FakeCollection:
-    def __init__(self):
-        self.add_payload = None
-        self.metadata = {}
-
-    def add(self, **kwargs):
-        self.add_payload = kwargs
 
 
 class FakeSearchCollection:
@@ -74,15 +68,29 @@ class KnowledgeServiceTests(unittest.TestCase):
     def tearDown(self):
         self.config_patch.stop()
 
-    def test_duplicate_detection_requires_current_ingestion_schema(self):
-        snapshot = {
-            "ids": ["chunk-1"],
-            "metadatas": [{"doc_id": "doc-1", "content_hash": "same"}],
-        }
 
-        self.assertFalse(KnowledgeService._snapshot_is_same_content(snapshot, "same"))
-        snapshot["metadatas"][0]["ingestion_schema_version"] = INGESTION_SCHEMA_VERSION
-        self.assertTrue(KnowledgeService._snapshot_is_same_content(snapshot, "same"))
+    def test_release_manifest_missing_acl_is_fail_closed(self):
+        service = object.__new__(KnowledgeService)
+        service._artifact_repository = SimpleNamespace(
+            releases=SimpleNamespace(
+                active=lambda: {"release_id": "release-1"},
+                get=lambda _release_id: {
+                    "document_ids": ["allowed", "missing-acl"],
+                    "access_policies": {
+                        "allowed": {
+                            "visibility": "internal",
+                            "allowed_roles": ["用户"],
+                        }
+                    },
+                },
+            )
+        )
+
+        allowed = service.allowed_document_ids(
+            AccessPrincipal(user_id=7, role="用户")
+        )
+
+        self.assertEqual(allowed, {"allowed"})
 
     def test_search_consistency_validation_is_cached_per_release(self):
         service = KnowledgeService(markdown_converter=FakeMarkdownConverter())
@@ -152,7 +160,10 @@ class KnowledgeServiceTests(unittest.TestCase):
         )
         service._get_embeddings = Mock()
 
-        preview = service.preview_document(b"pdf bytes", "manual.pdf")
+        service.parser_isolation_enabled = False
+        preview = asyncio.run(
+            service.preview_document_async(b"pdf bytes", "manual.pdf")
+        )
 
         self.assertEqual(preview["extension"], ".pdf")
         self.assertEqual(preview["diagnostics"]["detected_title_count"], 1)
@@ -200,13 +211,13 @@ class KnowledgeServiceTests(unittest.TestCase):
         self.assertEqual(chunks[1]["content"], "丙丁\n\n戊己")
         self.assertEqual(chunks[1]["paragraph_count"], 2)
 
-    def test_convert_to_markdown_uses_binary_stream_and_filename_metadata(self):
+    def test_prepare_document_uses_binary_stream_and_filename_metadata(self):
         converter = FakeMarkdownConverter()
         service = KnowledgeService(markdown_converter=converter)
 
-        result = service.convert_to_markdown(b"original bytes", "folder\\report.TXT")
+        result = service.prepare_document(b"original bytes", "folder\\report.TXT")
 
-        self.assertEqual(result, "# 标题\n\nMarkItDown 内容")
+        self.assertEqual(result["markdown"], "# 标题\n\nMarkItDown 内容")
         self.assertEqual(converter.calls[0]["bytes"], b"original bytes")
         kwargs = converter.calls[0]["kwargs"]
         if "stream_info" in kwargs:
@@ -215,39 +226,6 @@ class KnowledgeServiceTests(unittest.TestCase):
         else:
             self.assertEqual(kwargs["file_extension"], ".txt")
 
-    def test_add_document_sends_only_converted_markdown_to_rag_pipeline(self):
-        converter = FakeMarkdownConverter("## converted heading\n\nconverted body")
-        collection = FakeCollection()
-        service = KnowledgeService(
-            embedding_model="test-embedding",
-            markdown_converter=converter,
-            chunk_tokens=100,
-            overlap_tokens=10,
-        )
-        service._collection = collection
-        service._probed_dim = 2
-        service.validate_embedding_config = Mock(return_value={"consistent": True})
-        service._ensure_consistent_or_raise = Mock()
-        service._get_embeddings = Mock(return_value=[[0.1, 0.2]])
-        service.split_markdown = Mock(return_value=[{
-            "content": "## converted heading\n\nconverted body",
-            "heading_path": "converted heading",
-            "token_count": 5,
-            "start": 0,
-            "end": 35,
-            "paragraph_count": 1,
-        }])
-
-        info = service.add_document(b"not markdown", "manual.pdf")
-
-        service.split_markdown.assert_called_once_with("## converted heading\n\nconverted body")
-        service._get_embeddings.assert_called_once_with(["## converted heading\n\nconverted body"])
-        self.assertEqual(collection.add_payload["documents"], ["## converted heading\n\nconverted body"])
-        self.assertEqual(collection.add_payload["metadatas"][0]["content_format"], "markdown")
-        self.assertEqual(collection.add_payload["metadatas"][0]["converter"], "markitdown")
-        self.assertEqual(collection.add_payload["metadatas"][0]["source_extension"], ".pdf")
-        self.assertEqual(collection.add_payload["metadatas"][0]["heading_path"], "converted heading")
-        self.assertEqual(info["content_format"], "markdown")
 
     def test_embeddings_are_ordered_normalized_and_typed_as_documents(self):
         service = KnowledgeService(
@@ -331,169 +309,20 @@ class KnowledgeServiceTests(unittest.TestCase):
         self.assertEqual(chunks[0]["chunk_index"], 2)
         collection.get.assert_called_once_with(include=["documents", "metadatas"])
 
-    def test_same_name_legacy_collection_is_rebuilt_before_upload(self):
-        import services.knowledge_service as knowledge_module
 
-        with tempfile.TemporaryDirectory() as db_path:
-            with patch.object(knowledge_module, "CHROMA_PATH", db_path):
-                service = KnowledgeService(
-                    embedding_model="text-embedding-v2",
-                    markdown_converter=FakeMarkdownConverter("# 新版本\n\n新内容"),
-                )
-                legacy = service.client.get_or_create_collection(
-                    name=knowledge_module.DOC_COLLECTION,
-                    metadata={"hnsw:space": "cosine"},
-                )
-                legacy.add(
-                    ids=["legacy_0"],
-                    embeddings=[[1.0, 0.0]],
-                    documents=["旧内容"],
-                    metadatas=[{
-                        "doc_id": "legacy-doc",
-                        "filename": "manual.pdf",
-                        "chunk_index": 0,
-                        "embedding_model": "text-embedding-v2",
-                        "embedding_dim": 2,
-                    }],
-                )
-                service._get_embeddings = Mock(return_value=[[0.6, 0.8]])
 
-                info = service.add_document(b"new pdf bytes", "manual.pdf")
-
-                self.assertTrue(info["replaced_existing"])
-                self.assertEqual(service.collection.count(), 1)
-                self.assertEqual(service.collection.get()["ids"], [f"{info['doc_id']}_0"])
-                self.assertEqual(
-                    service.collection.metadata["embedding_schema_version"],
-                    knowledge_module.EMBEDDING_SCHEMA_VERSION,
-                )
-
-    def test_empty_collection_with_stale_dimension_is_recreated(self):
-        import services.knowledge_service as knowledge_module
-
-        with tempfile.TemporaryDirectory() as db_path:
-            with patch.object(knowledge_module, "CHROMA_PATH", db_path):
-                service = KnowledgeService(
-                    embedding_model="text-embedding-v2",
-                    markdown_converter=FakeMarkdownConverter("# 新文档\n\n内容"),
-                )
-                seeded = service.client.get_or_create_collection(
-                    name=knowledge_module.DOC_COLLECTION,
-                    metadata={
-                        **knowledge_module.BASE_COLLECTION_METADATA,
-                        "embedding_model": "text-embedding-v2",
-                    },
-                )
-                seeded.add(
-                    ids=["dimension_2"],
-                    embeddings=[[1.0, 0.0]],
-                    documents=["测试"],
-                    metadatas=[{"filename": "old.md", "embedding_model": "text-embedding-v2"}],
-                )
-                seeded.delete(ids=["dimension_2"])
-                service._get_embeddings = Mock(return_value=[[0.1, 0.2, 0.3]])
-
-                info = service.add_document(b"new bytes", "new.md")
-
-                self.assertEqual(info["chunk_count"], 1)
-                stored = service.collection.get(include=["embeddings"])
-                self.assertEqual(len(stored["embeddings"][0]), 3)
-
-    def test_convert_to_markdown_rejects_unsupported_extensions_before_conversion(self):
+    def test_prepare_document_rejects_unsupported_extensions_before_conversion(self):
         converter = FakeMarkdownConverter()
         service = KnowledgeService(markdown_converter=converter)
 
         with self.assertRaisesRegex(ValueError, "不支持的文件格式"):
-            service.convert_to_markdown(b"content", "script.exe")
+            service.prepare_document(b"content", "script.exe")
 
         self.assertEqual(converter.calls, [])
 
-    def test_duplicate_upload_reuses_existing_document_without_reembedding(self):
-        import services.knowledge_service as knowledge_module
 
-        with tempfile.TemporaryDirectory() as db_path:
-            with patch.object(knowledge_module, "CHROMA_PATH", db_path):
-                service = KnowledgeService(
-                    embedding_model="text-embedding-v2",
-                    markdown_converter=FakeMarkdownConverter("# 手册\n\n相同内容"),
-                )
-                service._get_embeddings = Mock(return_value=[[1.0, 0.0]])
 
-                first = service.add_document(b"same file", "manual.md")
-                service.complete_replacement(first["doc_id"])
-                second = service.add_document(b"same file", "manual.md")
 
-                self.assertTrue(second["unchanged"])
-                self.assertFalse(second["replaced_existing"])
-                self.assertEqual(second["doc_id"], first["doc_id"])
-                self.assertEqual(service.collection.count(), 1)
-                self.assertEqual(service._get_embeddings.call_count, 1)
-
-    def test_same_name_changed_upload_can_rollback_to_old_vectors(self):
-        import services.knowledge_service as knowledge_module
-
-        converter = FakeMarkdownConverter("# 手册\n\n旧内容")
-        with tempfile.TemporaryDirectory() as db_path:
-            with patch.object(knowledge_module, "CHROMA_PATH", db_path):
-                service = KnowledgeService(
-                    embedding_model="text-embedding-v2",
-                    markdown_converter=converter,
-                )
-                service._get_embeddings = Mock(return_value=[[1.0, 0.0]])
-
-                first = service.add_document(b"old file", "manual.md")
-                service.complete_replacement(first["doc_id"])
-                converter.markdown = "# 手册\n\n新内容"
-                second = service.add_document(b"new file", "manual.md")
-
-                self.assertTrue(second["replaced_existing"])
-                self.assertEqual(service.collection.count(), 1)
-                self.assertIn("新内容", service.collection.get()["documents"][0])
-
-                self.assertTrue(service.rollback_replacement(second["doc_id"]))
-                restored = service.collection.get(include=["documents", "metadatas"])
-                self.assertEqual(restored["metadatas"][0]["doc_id"], first["doc_id"])
-                self.assertIn("旧内容", restored["documents"][0])
-
-    def test_delete_preflight_mismatch_keeps_vectors_unchanged(self):
-        import services.knowledge_service as knowledge_module
-
-        with tempfile.TemporaryDirectory() as db_path:
-            with patch.object(knowledge_module, "CHROMA_PATH", db_path):
-                service = KnowledgeService(
-                    embedding_model="text-embedding-v2",
-                    markdown_converter=FakeMarkdownConverter("# 手册\n\n内容"),
-                )
-                service._get_embeddings = Mock(return_value=[[1.0, 0.0]])
-                info = service.add_document(b"file", "manual.md")
-
-                with self.assertRaisesRegex(ValueError, "分块数量不一致"):
-                    service.snapshot_document(info["doc_id"], expected_count=2)
-                with self.assertRaisesRegex(ValueError, "分块数量不一致"):
-                    service.delete_document(info["doc_id"], expected_count=2)
-
-                self.assertEqual(service.collection.count(), 1)
-
-    def test_deleted_document_snapshot_can_be_restored(self):
-        import services.knowledge_service as knowledge_module
-
-        with tempfile.TemporaryDirectory() as db_path:
-            with patch.object(knowledge_module, "CHROMA_PATH", db_path):
-                service = KnowledgeService(
-                    embedding_model="text-embedding-v2",
-                    markdown_converter=FakeMarkdownConverter("# 手册\n\n内容"),
-                )
-                service._get_embeddings = Mock(return_value=[[1.0, 0.0]])
-                info = service.add_document(b"file", "manual.md")
-                snapshot = service.snapshot_document(info["doc_id"], expected_count=1)
-
-                self.assertEqual(
-                    service.delete_document(info["doc_id"], expected_count=1),
-                    1,
-                )
-                self.assertEqual(service.collection.count(), 0)
-                service.restore_document_snapshot(snapshot)
-                self.assertEqual(service.collection.count(), 1)
 
     def test_reconcile_metadata_reports_healthy_and_mismatched_documents(self):
         import services.knowledge_service as knowledge_module
@@ -504,12 +333,24 @@ class KnowledgeServiceTests(unittest.TestCase):
                     embedding_model="text-embedding-v2",
                     markdown_converter=FakeMarkdownConverter("# 手册\n\n内容"),
                 )
-                service._get_embeddings = Mock(return_value=[[1.0, 0.0]])
-                info = service.add_document(b"file", "manual.md")
-                service.complete_replacement(info["doc_id"])
+                doc_id = "doc-reconcile"
+                service.collection.add(
+                    ids=[f"{doc_id}_0"],
+                    embeddings=[[1.0, 0.0]],
+                    documents=["内容"],
+                    metadatas=[{
+                        "doc_id": doc_id,
+                        "filename": "manual.md",
+                        "chunk_index": 0,
+                    }],
+                )
+                service.validate_embedding_config = Mock(return_value={
+                    "consistent": True,
+                    "issues": [],
+                })
                 sql_row = {
                     "id": 1,
-                    "filename": info["doc_id"],
+                    "filename": doc_id,
                     "original_name": "manual.md",
                     "chunk_count": 1,
                 }

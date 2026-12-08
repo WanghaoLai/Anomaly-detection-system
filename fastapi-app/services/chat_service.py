@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 class ChatService:
     # P0 行为契约的一部分。提示词提升为类常量后，基线检查可以在不发起模型
     # 请求的情况下检测意外改动；实例字段继续保留，兼容现有调用方和测试替身。
-    SYSTEM_PROMPT = """你是工业异常检测系统的智能问答助手。
+    SYSTEM_PROMPT = """你是工业视觉异常检测管理系统的智能问答助手。
 
 你的职责：
 1. 回答用户关于工业异常检测、数据集、算法、知识库资料的问题
@@ -183,6 +183,10 @@ class ChatService:
         )
         if self.rag_request_deadline_seconds <= 0:
             raise ValueError("AI_RAG_REQUEST_DEADLINE_SECONDS 必须大于 0")
+
+    async def aclose(self) -> None:
+        """释放聊天服务持有的本地推理资源。"""
+        self.reranker.close()
 
     def _retrieval_selector(self) -> HybridResultSelector:
         """从兼容配置字段构建无状态策略，确保运行期调参立即生效。"""
@@ -721,38 +725,15 @@ class ChatService:
             )
         return self._pack_context([])
 
-    def _get_rag_context(self, query: str) -> str:
-        """P0/P4 兼容入口；HTTP 请求必须走带可信 principal 的回答链路。"""
-
-        return self._retrieve_packed_context(query).text
-
-    def _build_retrieval_query(self, user_message: str, history: list) -> str:
-        """对短句或指代型追问补入最近用户问题，不额外调用 LLM。"""
-        return HistoryAwareQueryTransformer(
-            self.rag_query_history_turns
-        ).transform(user_message, history)
-
     async def _aresolve_query(
         self, user_message: str, history: list
     ) -> QueryResolution:
         """Resolve route and retrieval-only rewrite exactly once per request."""
         return await self.query_resolver.resolve(user_message, history)
 
-    @staticmethod
-    def _result_score(result: dict) -> float:
-        return HybridResultSelector.result_score(result)
-
-    @classmethod
-    def _is_near_duplicate(cls, candidate: dict, selected: list) -> bool:
-        return HybridResultSelector.is_near_duplicate(candidate, selected)
-
     def _select_rag_results(self, candidates: list) -> tuple[list, dict]:
         """按分数过滤并移除相同或高度重叠的分块。"""
         return self._retrieval_selector().select_dense(candidates)
-
-    @classmethod
-    def _lexical_score(cls, query: str, document: str) -> float:
-        return HybridResultSelector.lexical_score(query, document)
 
     def _select_hybrid_results(
         self,
@@ -777,8 +758,3 @@ class ChatService:
             max_body_tokens=self.rag_context_max_node_tokens,
             duplicate_similarity=self.rag_context_duplicate_similarity,
         )).pack(results, query=query)
-
-    def _build_numbered_context(self, results: list) -> tuple[str, int]:
-        """生成可引用的 [K1] 上下文，并严格执行总 Token 预算。"""
-        packed = self._pack_context(results)
-        return packed.text, packed.token_count

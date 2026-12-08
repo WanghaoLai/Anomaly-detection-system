@@ -1,5 +1,6 @@
 """由已训练模型驱动的通用算法推理 API。"""
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -7,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from common.auth import get_current_user
 from common.result import PageInfo, Result
+from common.response_visibility import admin_only_fields
 from models import Algorithm, Dataset, InferenceJob, TrainingJob
 from services.inference_executor_service import (
     InferenceExecutorError,
@@ -20,6 +22,7 @@ router = APIRouter(
     prefix="/inference",
     dependencies=[Depends(get_current_user)],
 )
+logger = logging.getLogger(__name__)
 
 
 class InferenceJobCreate(BaseModel):
@@ -30,7 +33,11 @@ class InferenceJobCreate(BaseModel):
     requested_gpu: int | None = Field(default=None, alias="requestedGpu", ge=0)
 
 
-def _data(job: InferenceJob, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+def _data(
+    job: InferenceJob,
+    metadata: dict[str, Any] | None = None,
+    current_user: dict | None = None,
+) -> dict[str, Any]:
     try:
         server = gpu_server_registry.public_identity(job.server_id)
     except GpuServerError:
@@ -39,7 +46,7 @@ def _data(job: InferenceJob, metadata: dict[str, Any] | None = None) -> dict[str
             "server_name": "未配置的服务器",
             "server_host": "--",
         }
-    return {
+    return admin_only_fields({
         "id": job.id,
         "jobNo": job.job_no,
         "trainingJobId": job.training_job_id,
@@ -52,11 +59,13 @@ def _data(job: InferenceJob, metadata: dict[str, Any] | None = None) -> dict[str
         "assignedGpu": job.assigned_gpu,
         "exitCode": job.exit_code,
         "failureReason": job.failure_reason,
+        "stopRequestedAt": job.stop_requested_at,
+        "forceKillSentAt": job.force_kill_sent_at,
         "submittedAt": job.submitted_at,
         "startedAt": job.started_at,
         "finishedAt": job.finished_at,
         **(metadata or {}),
-    }
+    }, current_user, {"serverHost"})
 
 
 async def _metadata(jobs: list[InferenceJob]) -> dict[int, dict[str, Any]]:
@@ -132,7 +141,7 @@ async def options(current_user: dict = Depends(get_current_user)):
             if job.server_id == "primary"
             else list(range(int(server_service.config.get("expected_gpu_count") or 0)))
         )
-        items.append({
+        items.append(admin_only_fields({
             "id": job.id,
             "jobNo": job.job_no,
             "algorithmName": algorithm.name if algorithm else None,
@@ -144,7 +153,7 @@ async def options(current_user: dict = Depends(get_current_user)):
             "gpuOptions": gpu_options,
             "classes": ((job.config_json or {}).get("parameters") or {}).get("classes") or [],
             "finishedAt": job.finished_at,
-        })
+        }, current_user, {"serverHost"}))
     return Result.success({
         "models": items,
         "maxConcurrentJobs": inference_executor_service.config["max_concurrent_jobs"],
@@ -163,10 +172,23 @@ async def create_job(
             {"classes": request.classes},
             request.requested_gpu,
         )
-        await inference_executor_service.dispatch_job(job.id)
+        # 任务一旦提交成功，数据库中的 QUEUED 记录就是用户可追踪的事实。
+        # 即时调度只是降低等待时间的优化；SSH、GPU 探测等瞬时故障不能把
+        # 已经创建的任务伪装成“创建失败”，否则用户重试会产生重复任务。
+        try:
+            await inference_executor_service.dispatch_job(job.id)
+        except InferenceExecutorError:
+            logger.warning(
+                "Inference job %s was persisted but immediate dispatch failed; "
+                "the background scheduler will retry it",
+                job.id,
+                exc_info=True,
+            )
         created = await InferenceJob.get(id=job.id)
         metadata = await _metadata([created])
-        return Result.success(_data(created, metadata.get(created.id)))
+        return Result.success(_data(
+            created, metadata.get(created.id), current_user
+        ))
     except InferenceExecutorError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -185,7 +207,7 @@ async def list_jobs(
     metadata = await _metadata(jobs)
     return Result.success(PageInfo(
         total=total,
-        list=[_data(job, metadata.get(job.id)) for job in jobs],
+        list=[_data(job, metadata.get(job.id), current_user) for job in jobs],
     ))
 
 
@@ -197,4 +219,40 @@ async def get_job(job_id: int, current_user: dict = Depends(get_current_user)):
     except InferenceExecutorError:
         pass
     metadata = await _metadata([job])
-    return Result.success(_data(job, metadata.get(job.id)))
+    return Result.success(_data(job, metadata.get(job.id), current_user))
+
+
+@router.post("/jobs/{job_id}/cancel")
+async def cancel_job(
+    job_id: int,
+    current_user: dict = Depends(get_current_user),
+):
+    job = await _accessible(job_id, current_user)
+    try:
+        job = await inference_executor_service.cancel_job(
+            job.id,
+            actor=current_user,
+        )
+        metadata = await _metadata([job])
+        return Result.success(_data(job, metadata.get(job.id), current_user))
+    except InferenceExecutorError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/jobs/{job_id}/stop")
+async def stop_job(
+    job_id: int,
+    current_user: dict = Depends(get_current_user),
+):
+    job = await _accessible(job_id, current_user)
+    if job.status not in {"STARTING", "RUNNING", "STOPPING"}:
+        raise HTTPException(status_code=400, detail="当前推理任务状态不能停止")
+    try:
+        job = await inference_executor_service.stop_job(
+            job.id,
+            actor=current_user,
+        )
+        metadata = await _metadata([job])
+        return Result.success(_data(job, metadata.get(job.id), current_user))
+    except InferenceExecutorError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

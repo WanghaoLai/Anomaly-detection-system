@@ -1,4 +1,5 @@
 import json
+import asyncio
 import sys
 import unittest
 from pathlib import Path
@@ -7,7 +8,12 @@ from pathlib import Path
 BACKEND_DIR = Path(__file__).parents[1] / "fastapi-app"
 sys.path.insert(0, str(BACKEND_DIR))
 
-from services.gpu_server_service import GpuServerError, GpuServerRegistry  # noqa: E402
+from services.gpu_server_service import (  # noqa: E402
+    GpuServerError,
+    GpuServerRegistry,
+    GpuServerService,
+    build_gpu_server_registry,
+)
 from settings import GPU_SERVER_CONFIG  # noqa: E402
 
 
@@ -105,6 +111,43 @@ class GpuServerRegistryTests(unittest.TestCase):
                 GPU_SERVER_CONFIG,
                 missing_credentials,
             )
+
+    def test_invalid_additional_configuration_reports_visible_fallback(self):
+        registry, status = build_gpu_server_registry(
+            GPU_SERVER_CONFIG,
+            '[{"id":"gpu-2","name":"GPU 2","url":"ssh://bad"}]',
+        )
+
+        self.assertFalse(status["healthy"])
+        self.assertTrue(status["fallbackToPrimary"])
+        self.assertEqual(status["activeServerCount"], 1)
+        self.assertIn("未支持字段", status["error"])
+        self.assertEqual([item["id"] for item in registry.public_options()], ["primary"])
+
+    def test_concurrent_forced_refreshes_share_one_collection(self):
+        service = GpuServerService({
+            **GPU_SERVER_CONFIG,
+            "status_cache_seconds": 5,
+        })
+        calls = 0
+
+        async def collect():
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.01)
+            return {"online": True, "sequence": calls}
+
+        service._collect_summary = collect
+
+        async def run():
+            return await asyncio.gather(
+                service.get_summary(force=True),
+                service.get_summary(force=True),
+            )
+
+        first, second = asyncio.run(run())
+        self.assertEqual(calls, 1)
+        self.assertEqual(first, second)
 
 
 if __name__ == "__main__":

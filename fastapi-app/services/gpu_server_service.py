@@ -78,8 +78,20 @@ class GpuServerService:
                 asyncssh.connect(**self._connection_options()),
                 timeout=self.config["connect_timeout"],
             )
+        except TimeoutError as exc:
+            logger.warning(
+                "GPU server %s SSH connection timed out after %s seconds",
+                self.config.get("id", "primary"),
+                self.config["connect_timeout"],
+            )
+            raise GpuServerError("GPU 服务器 SSH 连接超时，请检查网络和 SSH 端口") from exc
         except Exception as exc:
-            logger.warning("GPU server SSH connection failed: %s", exc)
+            logger.warning(
+                "GPU server %s SSH connection failed (%s): %s",
+                self.config.get("id", "primary"),
+                type(exc).__name__,
+                exc,
+            )
             raise GpuServerError("无法连接 GPU 服务器") from exc
 
     async def _run(self, connection, command: str, check: bool = True):
@@ -210,17 +222,46 @@ class GpuServerService:
                 await connection.wait_closed()
 
     async def get_summary(self, force: bool = False) -> dict[str, Any]:
+        request_started = time.monotonic()
         cache_age = time.monotonic() - self._cache_time
         if not force and self._summary_cache and cache_age < self.config["status_cache_seconds"]:
             return self._summary_cache
 
         async with self._summary_lock:
             cache_age = time.monotonic() - self._cache_time
+            # 多个强制刷新同时到达时，等待者复用本请求开始后刚完成的采集，
+            # 避免锁只把并发 SSH 放大变成串行 SSH。
+            if force and self._summary_cache and self._cache_time >= request_started:
+                return self._summary_cache
             if not force and self._summary_cache and cache_age < self.config["status_cache_seconds"]:
                 return self._summary_cache
             self._summary_cache = await self._collect_summary()
             self._cache_time = time.monotonic()
             return self._summary_cache
+
+    def summary_for_user(
+        self,
+        summary: dict[str, Any],
+        app_username: str,
+    ) -> dict[str, Any]:
+        """保留服务器汇总，只暴露映射 Linux 账号自己的进程。"""
+        try:
+            linux_username = self.resolve_linux_account(app_username)
+        except GpuServerError:
+            linux_username = None
+        filtered = {
+            **summary,
+            "processes": [
+                dict(process)
+                for process in summary.get("processes") or []
+                if linux_username is not None
+                and process.get("username") == linux_username
+            ],
+        }
+        # 普通用户只需要服务器逻辑名称和自己的资源视图。
+        # 主机地址属于部署边界，不随业务响应暴露。
+        filtered.pop("host", None)
+        return filtered
 
     def resolve_linux_account(self, app_username: str) -> str:
         try:
@@ -654,10 +695,6 @@ class GpuServerRegistry:
     def default_service(self) -> GpuServerService:
         return self._services[self._default_id]
 
-    @property
-    def default_id(self) -> str:
-        return self._default_id
-
     def get(self, server_id: str = "") -> GpuServerService:
         selected_id = (server_id or self._default_id).strip()
         service = self._services.get(selected_id)
@@ -702,16 +739,40 @@ class GpuServerRegistry:
         ]
 
 
-try:
-    gpu_server_registry = GpuServerRegistry.from_environment(
-        GPU_SERVER_CONFIG,
-        GPU_ADDITIONAL_SERVERS_JSON,
-    )
-except GpuServerError:
-    # 监控页的追加配置错误不应阻止训练、推理等核心模块启动。
-    # 保留主服务器并记录完整异常，管理员可从日志修正 JSON。
-    logger.exception("GPU 追加服务器配置无效，已回退到主服务器")
-    gpu_server_registry = GpuServerRegistry([GPU_SERVER_CONFIG])
+def build_gpu_server_registry(
+    primary_config: dict[str, Any],
+    additional_json: str,
+) -> tuple[GpuServerRegistry, dict[str, Any]]:
+    """构建注册表并返回可安全展示给管理员的配置健康状态。"""
+    try:
+        registry = GpuServerRegistry.from_environment(
+            primary_config,
+            additional_json,
+        )
+        return registry, {
+            "healthy": True,
+            "fallbackToPrimary": False,
+            "activeServerCount": len(registry.public_options()),
+            "error": None,
+        }
+    except GpuServerError as exc:
+        # 监控页配置错误不应阻止训练、推理等核心模块启动；同时必须
+        # 保存结构化降级状态，不能只依赖容易被忽略的启动日志。
+        registry = GpuServerRegistry([primary_config])
+        return registry, {
+            "healthy": False,
+            "fallbackToPrimary": True,
+            "activeServerCount": 1,
+            "error": str(exc),
+        }
 
-# 保留旧单例导出，避免历史测试与内部调用失效。
-gpu_server_service = gpu_server_registry.default_service
+
+gpu_server_registry, gpu_server_configuration_status = build_gpu_server_registry(
+    GPU_SERVER_CONFIG,
+    GPU_ADDITIONAL_SERVERS_JSON,
+)
+if not gpu_server_configuration_status["healthy"]:
+    logger.error(
+        "GPU 追加服务器配置无效，已回退到主服务器: %s",
+        gpu_server_configuration_status["error"],
+    )

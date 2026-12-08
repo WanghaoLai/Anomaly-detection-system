@@ -72,6 +72,15 @@ class Phase0RunnerTests(unittest.TestCase):
         self.assertEqual(command[-2:], ["visa", "/data/visa"])
         self.assertIn("pcb1", command)
 
+    def test_builds_milk_loader_command(self):
+        config = valid_config()
+        config["dataset"] = {
+            "name": "Milk_box_phone", "root_directory": "/data/milk", "classes": ["milk_box"],
+        }
+        values = runner.validate_config(config, check_files=False)
+        command = runner.build_command(values, Path("/runs/milk/job-1"))
+        self.assertEqual(command[-4:], ["-d", "milk_box", "milk", "/data/milk"])
+
     def test_rejects_class_from_another_supported_dataset(self):
         config = valid_config()
         config["dataset"] = {
@@ -83,11 +92,21 @@ class Phase0RunnerTests(unittest.TestCase):
         with self.assertRaises(runner.ConfigError):
             runner.validate_config(config, check_files=False)
 
-    def test_rejects_more_than_ten_epochs(self):
+    def test_accepts_maximum_training_and_evaluation_values(self):
         config = valid_config()
-        config["training"]["epochs"] = 11
-        with self.assertRaises(runner.ConfigError):
-            runner.validate_config(config, check_files=False)
+        config["training"].update(epochs=1000, eval_every=100)
+        values = runner.validate_config(config, check_files=False)
+        command = runner.build_command(values, Path("/runs/phase0/job-1"))
+        self.assertEqual(command[command.index("--meta_epochs") + 1], "1000")
+        self.assertEqual(command[command.index("--eval_epochs") + 1], "100")
+
+    def test_rejects_invalid_training_and_evaluation_values(self):
+        for epochs, eval_every in ((0, 1), (1001, 1), (1000, 0), (1000, 101), (1, 2)):
+            with self.subTest(epochs=epochs, eval_every=eval_every):
+                config = valid_config()
+                config["training"].update(epochs=epochs, eval_every=eval_every)
+                with self.assertRaises(runner.ConfigError):
+                    runner.validate_config(config, check_files=False)
 
     def test_rejects_arbitrary_entrypoint(self):
         config = valid_config()

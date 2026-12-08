@@ -45,6 +45,8 @@ class AlgorithmAdapterTests(unittest.TestCase):
         base_schema = {
             "type": "object",
             "properties": {
+                "epochs": {"type": "integer", "maximum": 10, "default": 3},
+                "eval_every": {"type": "integer", "maximum": 10},
                 "classes": {
                     "type": "array",
                     "items": {"type": "string", "enum": ["screw"]},
@@ -57,6 +59,10 @@ class AlgorithmAdapterTests(unittest.TestCase):
 
         visa_schema = adapter.parameter_schema_for_dataset(base_schema, "VisA")
 
+        self.assertEqual(visa_schema["properties"]["epochs"]["maximum"], 1000)
+        self.assertEqual(visa_schema["properties"]["epochs"]["default"], 3)
+        self.assertEqual(visa_schema["properties"]["eval_every"]["maximum"], 100)
+        self.assertEqual(base_schema["properties"]["epochs"]["maximum"], 10)
         self.assertIn(
             "pcb1",
             visa_schema["properties"]["classes"]["items"]["enum"],
@@ -102,6 +108,15 @@ class AlgorithmAdapterTests(unittest.TestCase):
             btad_schema["properties"]["classes"]["title"],
             "BTAD 类别",
         )
+
+    def test_pbas_milk_dataset_uses_its_registered_class(self):
+        adapter = algorithm_adapter_registry.require("PBAS")
+        schema = adapter.parameter_schema_for_dataset({}, "Milk_box_phone")
+        self.assertEqual(schema["properties"]["classes"]["items"]["enum"], ["milk_box"])
+        parameters = adapter.validate_job_parameters(
+            {"epochs": 1}, "Milk_box_phone", {"root_directory": "/data/milk"},
+        )
+        self.assertEqual(parameters["classes"], ["milk_box"])
 
     def test_pbas_schema_unknown_dataset_returns_base_untouched(self):
         adapter = algorithm_adapter_registry.require("PBAS")

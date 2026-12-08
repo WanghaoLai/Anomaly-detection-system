@@ -5,6 +5,7 @@ import {
   API_BASE_URL,
   clearAuthState,
   getCsrfToken,
+  loadAuthenticatedUser,
   saveAuthenticatedUser,
 } from '@/utils/auth'
 
@@ -59,7 +60,6 @@ const router = createRouter({
         { path: 'trainingJobs', component: () => import('@/views/manager/TrainingJobs.vue') },
         { path: 'inferenceJobs', component: () => import('@/views/manager/InferenceJobs.vue') },
         { path: 'experimentResults', component: () => import('@/views/manager/ExperimentResults.vue') },
-        { path: 'upload', component: () => import('@/views/manager/Upload.vue') },
       ],
     },
     { path: '/login', component: () => import('@/views/Login.vue') },
@@ -96,12 +96,12 @@ router.beforeEach(async (to, from, next) => {
     return
   }
 
-  const cachedUser = localStorage.getItem('system-user')
-  if (!cachedUser) sessionVerified = false
+  const cachedUser = loadAuthenticatedUser()
+  if (!cachedUser.id) sessionVerified = false
 
   if (!sessionVerified) {
     // 登录页没有本地用户提示时无需额外请求；受保护页面始终验证 Cookie。
-    if (to.path === '/login' && !cachedUser) {
+    if (to.path === '/login' && !cachedUser.id) {
       clearAuthState()
       next()
       return
@@ -117,7 +117,7 @@ router.beforeEach(async (to, from, next) => {
     }
   }
 
-  const role = JSON.parse(localStorage.getItem('system-user') || '{}')?.role
+  const role = loadAuthenticatedUser().role
   if (ADMIN_ONLY_ROUTES.has(to.path) && role !== '管理员') {
     ElMessage.warning('该页面仅管理员可见')
     next('/manager/home')

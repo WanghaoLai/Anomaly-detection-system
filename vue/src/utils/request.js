@@ -5,6 +5,7 @@ import {
   API_BASE_URL,
   clearAuthState,
   getCsrfToken,
+  loadAuthenticatedUser,
   saveAuthenticatedUser,
 } from './auth'
 
@@ -41,7 +42,7 @@ const isAuthEndpoint = url => ['/login', '/refresh', '/logout', '/verify']
   .some(path => String(url).endsWith(path))
 
 const handleTerminalUnauthorized = url => {
-  const hadAuthenticatedUser = Boolean(localStorage.getItem('system-user'))
+  const hadAuthenticatedUser = Boolean(loadAuthenticatedUser().id)
   clearAuthState()
   if (
     hadAuthenticatedUser

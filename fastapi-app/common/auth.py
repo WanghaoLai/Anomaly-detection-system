@@ -13,6 +13,7 @@ from common.exception_handler import CustomException
 from models import Admin, AuthSession, User
 from settings import (
     ACCESS_COOKIE_NAME,
+    ALLOW_LEGACY_PLAINTEXT_PASSWORDS,
     CSRF_COOKIE_NAME,
     JWT_ACCESS_EXPIRE_MINUTES,
     JWT_ALGORITHM,
@@ -66,10 +67,39 @@ def verify_password(plaintext: str, stored: str) -> tuple:
     if is_bcrypt_hash(stored):
         return False, False
 
-    # 仅用于自动迁移遗留明文密码；数据迁移完成后应移除。
-    if plaintext == stored:
+    # 只在管理员显式保留迁移窗口时兼容遗留明文。
+    if ALLOW_LEGACY_PLAINTEXT_PASSWORDS and plaintext == stored:
         return True, True
     return False, False
+
+
+async def legacy_password_accounts() -> list[dict[str, object]]:
+    """返回仍未使用 bcrypt 的账号标识，不返回密码内容。"""
+    legacy: list[dict[str, object]] = []
+    for model, role in ((Admin, "管理员"), (User, "用户")):
+        rows = await model.all().values("id", "username", "password")
+        legacy.extend(
+            {
+                "id": row["id"],
+                "username": row["username"],
+                "role": role,
+            }
+            for row in rows
+            if isinstance(row.get("password"), str)
+            and not is_bcrypt_hash(row["password"])
+        )
+    return legacy
+
+
+async def validate_password_storage() -> int:
+    """禁用明文密码兼容后，若仍有旧账号则拒绝启动。"""
+    legacy = await legacy_password_accounts()
+    if legacy and not ALLOW_LEGACY_PLAINTEXT_PASSWORDS:
+        raise RuntimeError(
+            f"检测到 {len(legacy)} 个遗留明文密码账号；"
+            "请先运行 migrate_passwords.py --apply"
+        )
+    return len(legacy)
 
 
 def account_model_for_role(role: str):
@@ -169,11 +199,6 @@ def decode_token(token: str, expected_type: str) -> dict | None:
         return None
 
 
-def verify_access_token(token: str) -> dict | None:
-    """仅验证 Access Token 的密码学完整性；请求认证还会查询数据库。"""
-    return decode_token(token, "access")
-
-
 async def authenticate_token(token: str, expected_type: str) -> tuple[dict, object, AuthSession]:
     payload = decode_token(token, expected_type)
     if payload is None:
@@ -198,9 +223,17 @@ async def authenticate_token(token: str, expected_type: str) -> tuple[dict, obje
         session is None
         or session.revoked_at is not None
         or session.expires_at <= now
-        or (expected_type == "refresh" and session.refresh_jti != payload["jti"])
     ):
         raise HTTPException(status_code=401, detail="登录会话已失效，请重新登录")
+    if expected_type == "refresh" and session.refresh_jti != payload["jti"]:
+        # JWT 签名、账号版本和 sid 都有效，但 jti 已被轮换，说明旧刷新
+        # 令牌被再次使用。撤销该 sid 的整条令牌族，使攻击者和原客户端
+        # 刚拿到的 access/refresh token 都立即失效。
+        await AuthSession.filter(
+            id=session.id,
+            revoked_at__isnull=True,
+        ).update(revoked_at=now)
+        raise HTTPException(status_code=401, detail="检测到刷新令牌复用，请重新登录")
 
     current_user = {
         "user_id": account.id,
